@@ -185,8 +185,7 @@ func fillRandomFromCharset(dst, charset []byte) error {
 	if _, err := rand.Read(dst); err != nil {
 		return err
 	}
-	// Map random bytes cleanly onto charset. Slight modulo bias on 256%len is acceptable
-	// for protocol mimicry junk, or use rejection sampling for uniform distribution.
+	// Use rejection sampling to map random bytes uniformly onto charset without modulo bias.
 	limit := 256 - (256 % len(charset))
 	var scratch [64]byte
 	for i := range dst {

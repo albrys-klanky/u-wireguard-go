@@ -288,7 +288,7 @@ func (device *Device) CreateMessageInitiation(peer *Peer) (*MessageInitiation, e
 	handshake.mixHash(handshake.remoteStatic[:])
 
 	msg := MessageInitiation{
-		Type:      device.headers.init.Load().PickOne(),
+		Type:      device.loadWireConfig().h1.PickOne(),
 		Ephemeral: handshake.localEphemeral.publicKey(),
 	}
 
@@ -344,7 +344,7 @@ func (device *Device) ConsumeMessageInitiation(msg *MessageInitiation, endpoint 
 		chainKey [blake2s.Size]byte
 	)
 
-	if !device.headers.init.Load().Contains(msg.Type) {
+	if !device.loadWireConfig().h1.Contains(msg.Type) {
 		return nil
 	}
 
@@ -471,7 +471,7 @@ func (device *Device) CreateMessageResponse(peer *Peer) (*MessageResponse, error
 	}
 
 	var msg MessageResponse
-	msg.Type = device.headers.response.Load().PickOne()
+	msg.Type = device.loadWireConfig().h2.PickOne()
 	msg.Sender = handshake.localIndex
 	msg.Receiver = handshake.remoteIndex
 
@@ -521,7 +521,7 @@ func (device *Device) CreateMessageResponse(peer *Peer) (*MessageResponse, error
 }
 
 func (device *Device) ConsumeMessageResponse(msg *MessageResponse) *Peer {
-	if !device.headers.response.Load().Contains(msg.Type) {
+	if !device.loadWireConfig().h2.Contains(msg.Type) {
 		return nil
 	}
 
@@ -672,6 +672,22 @@ func (peer *Peer) BeginSymmetricSession() error {
 	setZero(recvKey[:])
 
 	keypair.created = time.Now()
+	rekeyAfter := device.rekeyAfterTime()
+	rejectAfter := device.rejectAfterTime()
+	if rekeyAfter >= rejectAfter {
+		rekeyAfter = rejectAfter / 2
+		if rekeyAfter <= 0 {
+			rekeyAfter = time.Second
+		}
+	}
+	threshold := rejectAfter - device.keepaliveTimeout() - device.rekeyTimeout()
+	if threshold <= 0 {
+		threshold = rejectAfter / 2
+	}
+	keypair.rekeyAfter = rekeyAfter
+	keypair.rejectAfter = rejectAfter
+	keypair.lastMinuteThreshold = threshold
+	peer.timers.sessionRejectAfter.Store(int64(rejectAfter))
 	keypair.replayFilter.Reset()
 	keypair.isInitiator = isInitiator
 	keypair.localIndex = peer.handshake.localIndex

@@ -109,11 +109,16 @@ func expiredRetransmitHandshake(peer *Peer) {
 		 * of a partial exchange.
 		 */
 		if peer.timersActive() && !peer.timers.zeroKeyMaterial.IsPending() {
-			peer.timers.zeroKeyMaterial.Mod(peer.device.rejectAfterTime() * 3)
+			zkm := peer.device.rejectAfterTime() * 3
+			peer.timers.zeroKeyMaterialAfter.Store(int64(zkm))
+			peer.timers.zeroKeyMaterial.Mod(zkm)
 		}
 		peer.noteSessionHandshakeStopped()
 	} else {
-		rekeyTimeout := peer.device.rekeyTimeout()
+		rekeyTimeout := time.Duration(peer.timers.retransmitDuration.Load())
+		if rekeyTimeout <= 0 {
+			rekeyTimeout = peer.device.rekeyTimeout()
+		}
 		peer.timers.handshakeAttempts.Add(1)
 		peer.device.log.Verbosef("%s - Handshake did not complete after %d seconds, retrying (try %d)", peer, int(rekeyTimeout.Seconds()), peer.timers.handshakeAttempts.Load()+1)
 
@@ -135,14 +140,22 @@ func expiredSendKeepalive(peer *Peer) {
 }
 
 func expiredNewHandshake(peer *Peer) {
-	peer.device.log.Verbosef("%s - Retrying handshake because we stopped hearing back after %d seconds", peer, int((peer.device.keepaliveTimeout() + peer.device.rekeyTimeout()).Seconds()))
+	d := time.Duration(peer.timers.newHandshakeDuration.Load())
+	if d <= 0 {
+		d = peer.device.keepaliveTimeout() + peer.device.rekeyTimeout()
+	}
+	peer.device.log.Verbosef("%s - Retrying handshake because we stopped hearing back after %d seconds", peer, int(d.Seconds()))
 	/* We clear the endpoint address src address, in case this is the cause of trouble. */
 	peer.markEndpointSrcForClearing()
 	peer.SendHandshakeInitiation(false)
 }
 
 func expiredZeroKeyMaterial(peer *Peer) {
-	peer.device.log.Verbosef("%s - Removing all keys, since we haven't received a new one in %d seconds", peer, int((peer.device.rejectAfterTime() * 3).Seconds()))
+	zkm := time.Duration(peer.timers.zeroKeyMaterialAfter.Load())
+	if zkm <= 0 {
+		zkm = peer.device.rejectAfterTime() * 3
+	}
+	peer.device.log.Verbosef("%s - Removing all keys, since we haven't received a new one in %d seconds", peer, int(zkm.Seconds()))
 	peer.ZeroAndFlushAll()
 	if peer.deleteOnIdle {
 		peer.device.log.Verbosef("%s - Removing idle lazy peer", peer)
@@ -160,7 +173,11 @@ func expiredSession(peer *Peer) {
 	if peer.sessionState.sessionExpires.IsZero() || time.Now().Before(peer.sessionState.sessionExpires) {
 		return
 	}
-	peer.device.log.Verbosef("%s - Session expired after %d seconds", peer, int(peer.device.rejectAfterTime().Seconds()))
+	rejectAfter := time.Duration(peer.timers.sessionRejectAfter.Load())
+	if rejectAfter <= 0 {
+		rejectAfter = peer.device.rejectAfterTime()
+	}
+	peer.device.log.Verbosef("%s - Session expired after %d seconds", peer, int(rejectAfter.Seconds()))
 	peer.noteSessionStateLocked(PeerSessionExpired)
 }
 
@@ -173,7 +190,9 @@ func expiredPersistentKeepalive(peer *Peer) {
 /* Should be called after an authenticated data packet is sent. */
 func (peer *Peer) timersDataSent() {
 	if peer.timersActive() && !peer.timers.newHandshake.IsPending() {
-		peer.timers.newHandshake.Mod(peer.device.keepaliveTimeout() + peer.device.rekeyTimeout() + time.Millisecond*time.Duration(fastrandn(RekeyTimeoutJitterMaxMs)))
+		d := peer.device.keepaliveTimeout() + peer.device.rekeyTimeout()
+		peer.timers.newHandshakeDuration.Store(int64(d))
+		peer.timers.newHandshake.Mod(d + time.Millisecond*time.Duration(fastrandn(RekeyTimeoutJitterMaxMs)))
 	}
 }
 
@@ -208,7 +227,9 @@ func (peer *Peer) timersHandshakeInitiated() {
 		peer.timers.maxHandshakeAttempts.Store(peer.device.maxHandshakeAttempts())
 	}
 	if peer.timersActive() {
-		peer.timers.retransmitHandshake.Mod(peer.device.rekeyTimeout() + time.Millisecond*time.Duration(fastrandn(RekeyTimeoutJitterMaxMs)))
+		rekeyTimeout := peer.device.rekeyTimeout()
+		peer.timers.retransmitDuration.Store(int64(rekeyTimeout))
+		peer.timers.retransmitHandshake.Mod(rekeyTimeout + time.Millisecond*time.Duration(fastrandn(RekeyTimeoutJitterMaxMs)))
 	}
 	peer.noteSessionHandshakeStarted()
 }
@@ -227,13 +248,19 @@ func (peer *Peer) timersHandshakeComplete() {
 /* Should be called after an ephemeral key is created, which is before sending a handshake response or after receiving a handshake response. */
 func (peer *Peer) timersSessionDerived() {
 	if peer.timersActive() {
-		rejectAfter := peer.device.rejectAfterTime()
+		rejectAfter := time.Duration(peer.timers.sessionRejectAfter.Load())
+		if rejectAfter <= 0 {
+			rejectAfter = peer.device.rejectAfterTime()
+			peer.timers.sessionRejectAfter.Store(int64(rejectAfter))
+		}
+		zkm := rejectAfter * 3
+		peer.timers.zeroKeyMaterialAfter.Store(int64(zkm))
 		peer.sessionState.Lock()
 		peer.sessionState.sessionExpires = time.Now().Add(rejectAfter)
 		peer.noteSessionStateLocked(PeerSessionEstablished)
 		peer.sessionState.Unlock()
 		peer.timers.sessionExpired.Mod(rejectAfter)
-		peer.timers.zeroKeyMaterial.Mod(rejectAfter * 3)
+		peer.timers.zeroKeyMaterial.Mod(zkm)
 	} else {
 		peer.noteSessionState(PeerSessionEstablished)
 	}

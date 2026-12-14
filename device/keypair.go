@@ -22,14 +22,38 @@ import (
  */
 
 type Keypair struct {
-	sendNonce    atomic.Uint64
-	send         cipher.AEAD
-	receive      cipher.AEAD
-	replayFilter replay.Filter
-	isInitiator  bool
-	created      time.Time
-	localIndex   uint32
-	remoteIndex  uint32
+	sendNonce           atomic.Uint64
+	send                cipher.AEAD
+	receive             cipher.AEAD
+	replayFilter        replay.Filter
+	isInitiator         bool
+	created             time.Time
+	localIndex          uint32
+	remoteIndex         uint32
+	rekeyAfter          time.Duration
+	rejectAfter         time.Duration
+	lastMinuteThreshold time.Duration
+}
+
+func (kp *Keypair) rekeyAfterTime() time.Duration {
+	if kp != nil && kp.rekeyAfter > 0 {
+		return kp.rekeyAfter
+	}
+	return RekeyAfterTime
+}
+
+func (kp *Keypair) rejectAfterTime() time.Duration {
+	if kp != nil && kp.rejectAfter > 0 {
+		return kp.rejectAfter
+	}
+	return RejectAfterTime
+}
+
+func (kp *Keypair) lastMinuteHandshakeThreshold() time.Duration {
+	if kp != nil && kp.lastMinuteThreshold > 0 {
+		return kp.lastMinuteThreshold
+	}
+	return RejectAfterTime - KeepaliveTimeout - RekeyTimeout
 }
 
 type Keypairs struct {

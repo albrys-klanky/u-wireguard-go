@@ -552,6 +552,8 @@ func (bind *WinRingBind) Send(bufs [][]byte, endpoint Endpoint, offset int) erro
 	return nil
 }
 
+// SetReservedForEndpoint is a compatibility no-op on WinRingBind; WARP
+// reserved bytes are configured via UAPI per peer and stamped inside device.
 func (bind *WinRingBind) SetReservedForEndpoint(destination netip.AddrPort, reserved [3]byte) {
 }
 

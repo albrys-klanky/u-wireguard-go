@@ -20,7 +20,8 @@ func FuzzAWGParseCPS(f *testing.F) {
 		"",
 		"   ",
 		"<b 0xdeadbeef>",
-		"<b 0x00112233><c><t><r 16><rc 12><rd 8>",
+		"<b 0x00112233><t><r 16><rc 12><rd 8>",
+		"<b 0x00112233><c><t><r 16><rc 12><rd 8>", // intentionally exercises rejection of unsupported legacy <c> tag
 		"<r 1000>",
 		"<r 1001>",
 		"<b 0x123>",
@@ -107,10 +108,6 @@ func FuzzAWGReceiveAndDemux(f *testing.F) {
 		case 1:
 			// Also ensure DeterminePacketTypeAndPadding tolerates short/empty slices without HPK.
 			plain := &Device{}
-			plain.headers.init.Store(UintRange{Min: 1, Max: 1})
-			plain.headers.response.Store(UintRange{Min: 2, Max: 2})
-			plain.headers.cookie.Store(UintRange{Min: 3, Max: 3})
-			plain.headers.transport.Store(UintRange{Min: 4, Max: 4})
 			_, _, _, _, _ = plain.DeterminePacketTypeAndPadding(data)
 		case 2:
 			_, _ = parseCPSChain(string(data))

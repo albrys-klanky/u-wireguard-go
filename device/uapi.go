@@ -48,18 +48,7 @@ var byteBufferPool = &sync.Pool{
 }
 
 func (device *Device) hasWireMutationAWG() bool {
-	if device.paddings.init.Load() > 0 ||
-		device.paddings.response.Load() > 0 ||
-		device.paddings.cookie.Load() > 0 ||
-		device.paddings.transport.Load() > 0 ||
-		device.randomTrailers.Load() ||
-		device.HasHeaderProtection() {
-		return true
-	}
-	return !device.headers.init.Load().Equals(UintRange{Min: MessageInitiationType, Max: MessageInitiationType}) ||
-		!device.headers.response.Load().Equals(UintRange{Min: MessageResponseType, Max: MessageResponseType}) ||
-		!device.headers.cookie.Load().Equals(UintRange{Min: MessageCookieReplyType, Max: MessageCookieReplyType}) ||
-		!device.headers.transport.Load().Equals(UintRange{Min: MessageTransportType, Max: MessageTransportType})
+	return device.loadWireConfig().hasWireMutation()
 }
 
 type ipcSetDevice struct {
@@ -88,32 +77,33 @@ type ipcSetDevice struct {
 }
 
 func newIpcSetDevice(device *Device) *ipcSetDevice {
+	cfg := device.loadWireConfig()
 	d := &ipcSetDevice{
 		jc:                     device.junk.count.Load(),
 		jmin:                   device.junk.min.Load(),
 		jmax:                   device.junk.max.Load(),
-		s1:                     device.paddings.init.Load(),
-		s2:                     device.paddings.response.Load(),
-		s3:                     device.paddings.cookie.Load(),
-		s4:                     device.paddings.transport.Load(),
-		h1:                     device.headers.init.Load(),
-		h2:                     device.headers.response.Load(),
-		h3:                     device.headers.cookie.Load(),
-		h4:                     device.headers.transport.Load(),
-		contentPaddingAddition: device.contentPaddingAddition.Load(),
+		s1:                     cfg.s1,
+		s2:                     cfg.s2,
+		s3:                     cfg.s3,
+		s4:                     cfg.s4,
+		h1:                     cfg.h1,
+		h2:                     cfg.h2,
+		h3:                     cfg.h3,
+		h4:                     cfg.h4,
+		contentPaddingAddition: cfg.contentPaddingAddition,
 		rekeyAfterTimeSec:      device.timings.rekeyAfterTimeSec.Load(),
 		rekeyTimeoutSec:        device.timings.rekeyTimeoutSec.Load(),
 		rejectAfterTimeSec:     device.timings.rejectAfterTimeSec.Load(),
 		keepaliveTimeoutSec:    device.timings.keepaliveTimeoutSec.Load(),
 		maxHandshakeAttempts:   device.timings.maxHandshakeAttempts.Load(),
-		randomTrailers:         device.randomTrailers.Load(),
-		disableCookies:         device.disableCookies.Load(),
+		randomTrailers:         cfg.randomTrailers,
+		disableCookies:         cfg.disableCookies,
 	}
 	for i := range device.ipackets {
 		d.ipackets[i] = device.ipackets[i].Load()
 	}
-	if key := device.headerProtectionKey.Load(); key != nil {
-		d.hpk = *key
+	if cfg.hasHPK {
+		d.hpk = cfg.hpk
 	}
 	return d
 }
@@ -172,6 +162,34 @@ func (d *ipcSetDevice) validate() error {
 			return fmt.Errorf("header_protection_key requires s1, s2, s3, and s4 to all be >= %d", HeaderCipherNonceSize)
 		}
 	}
+
+	timerRanges := [5]struct {
+		name string
+		val  UintRange
+	}{
+		{"rekey_after_time", d.rekeyAfterTimeSec},
+		{"rekey_timeout", d.rekeyTimeoutSec},
+		{"reject_after_time", d.rejectAfterTimeSec},
+		{"keepalive_timeout", d.keepaliveTimeoutSec},
+		{"max_handshake_attempts", d.maxHandshakeAttempts},
+	}
+	for _, tr := range timerRanges {
+		if !tr.val.IsZero() && tr.val.Min == 0 {
+			return fmt.Errorf("%s range %q must have min >= 1 when non-zero", tr.name, tr.val.String())
+		}
+	}
+	effectiveRekeyMax := uint32(RekeyAfterTime / time.Second)
+	if !d.rekeyAfterTimeSec.IsZero() {
+		effectiveRekeyMax = d.rekeyAfterTimeSec.Max
+	}
+	effectiveRejectMin := uint32(RejectAfterTime / time.Second)
+	if !d.rejectAfterTimeSec.IsZero() {
+		effectiveRejectMin = d.rejectAfterTimeSec.Min
+	}
+	if effectiveRekeyMax >= effectiveRejectMin {
+		return fmt.Errorf("rekey_after_time max (%ds) must be less than reject_after_time min (%ds)", effectiveRekeyMax, effectiveRejectMin)
+	}
+
 	return nil
 }
 
@@ -189,31 +207,30 @@ func (d *ipcSetDevice) commit(device *Device) error {
 	device.junk.count.Store(d.jc)
 	device.junk.min.Store(d.jmin)
 	device.junk.max.Store(d.jmax)
-	device.paddings.init.Store(d.s1)
-	device.paddings.response.Store(d.s2)
-	device.paddings.cookie.Store(d.s3)
-	device.paddings.transport.Store(d.s4)
-	device.headers.init.Store(d.h1)
-	device.headers.response.Store(d.h2)
-	device.headers.cookie.Store(d.h3)
-	device.headers.transport.Store(d.h4)
 	for i := range d.ipackets {
 		device.ipackets[i].Store(d.ipackets[i])
 	}
-	if d.hpk.IsZero() {
-		device.headerProtectionKey.Store(nil)
-	} else {
-		keyCopy := d.hpk
-		device.headerProtectionKey.Store(&keyCopy)
+	nextCfg := &awgWireConfig{
+		s1:                     d.s1,
+		s2:                     d.s2,
+		s3:                     d.s3,
+		s4:                     d.s4,
+		h1:                     d.h1,
+		h2:                     d.h2,
+		h3:                     d.h3,
+		h4:                     d.h4,
+		hpk:                    d.hpk,
+		hasHPK:                 !d.hpk.IsZero(),
+		contentPaddingAddition: d.contentPaddingAddition,
+		randomTrailers:         d.randomTrailers,
+		disableCookies:         d.disableCookies,
 	}
-	device.contentPaddingAddition.Store(d.contentPaddingAddition)
+	device.wireConfig.Store(nextCfg)
 	device.timings.rekeyAfterTimeSec.Store(d.rekeyAfterTimeSec)
 	device.timings.rekeyTimeoutSec.Store(d.rekeyTimeoutSec)
 	device.timings.rejectAfterTimeSec.Store(d.rejectAfterTimeSec)
 	device.timings.keepaliveTimeoutSec.Store(d.keepaliveTimeoutSec)
 	device.timings.maxHandshakeAttempts.Store(d.maxHandshakeAttempts)
-	device.randomTrailers.Store(d.randomTrailers)
-	device.disableCookies.Store(d.disableCookies)
 	d.dirty = false
 	return nil
 }
@@ -278,45 +295,46 @@ func (device *Device) IpcGetOperation(w io.Writer) error {
 		if jmax := device.junk.max.Load(); jmax != 0 {
 			sendf("jmax=%d", jmax)
 		}
-		if s1 := device.paddings.init.Load(); s1 != 0 {
-			sendf("s1=%d", s1)
+		cfg := device.loadWireConfig()
+		if cfg.s1 != 0 {
+			sendf("s1=%d", cfg.s1)
 		}
-		if s2 := device.paddings.response.Load(); s2 != 0 {
-			sendf("s2=%d", s2)
+		if cfg.s2 != 0 {
+			sendf("s2=%d", cfg.s2)
 		}
-		if s3 := device.paddings.cookie.Load(); s3 != 0 {
-			sendf("s3=%d", s3)
+		if cfg.s3 != 0 {
+			sendf("s3=%d", cfg.s3)
 		}
-		if s4 := device.paddings.transport.Load(); s4 != 0 {
-			sendf("s4=%d", s4)
+		if cfg.s4 != 0 {
+			sendf("s4=%d", cfg.s4)
 		}
-		if h1 := device.headers.init.Load(); !h1.Equals(UintRange{Min: MessageInitiationType, Max: MessageInitiationType}) {
-			sendf("h1=%s", h1.String())
+		if !cfg.h1.Equals(UintRange{Min: MessageInitiationType, Max: MessageInitiationType}) {
+			sendf("h1=%s", cfg.h1.String())
 		}
-		if h2 := device.headers.response.Load(); !h2.Equals(UintRange{Min: MessageResponseType, Max: MessageResponseType}) {
-			sendf("h2=%s", h2.String())
+		if !cfg.h2.Equals(UintRange{Min: MessageResponseType, Max: MessageResponseType}) {
+			sendf("h2=%s", cfg.h2.String())
 		}
-		if h3 := device.headers.cookie.Load(); !h3.Equals(UintRange{Min: MessageCookieReplyType, Max: MessageCookieReplyType}) {
-			sendf("h3=%s", h3.String())
+		if !cfg.h3.Equals(UintRange{Min: MessageCookieReplyType, Max: MessageCookieReplyType}) {
+			sendf("h3=%s", cfg.h3.String())
 		}
-		if h4 := device.headers.transport.Load(); !h4.Equals(UintRange{Min: MessageTransportType, Max: MessageTransportType}) {
-			sendf("h4=%s", h4.String())
+		if !cfg.h4.Equals(UintRange{Min: MessageTransportType, Max: MessageTransportType}) {
+			sendf("h4=%s", cfg.h4.String())
 		}
 		for i := range device.ipackets {
 			if chain := device.ipackets[i].Load(); chain != nil {
 				sendf("i%d=%s", i+1, chain.raw)
 			}
 		}
-		if key := device.headerProtectionKey.Load(); key != nil && !key.IsZero() {
-			sendf("header_protection_key=%s", key.Hex())
+		if cfg.hasHPK {
+			sendf("header_protection_key=%s", cfg.hpk.Hex())
 		}
-		if cpa := device.contentPaddingAddition.Load(); !cpa.IsZero() {
-			sendf("content_padding_addition=%s", cpa.String())
+		if !cfg.contentPaddingAddition.IsZero() {
+			sendf("content_padding_addition=%s", cfg.contentPaddingAddition.String())
 		}
-		if device.randomTrailers.Load() {
+		if cfg.randomTrailers {
 			sendf("random_trailers=true")
 		}
-		if device.disableCookies.Load() {
+		if cfg.disableCookies {
 			sendf("disable_cookies=true")
 		}
 		if r := device.timings.rekeyAfterTimeSec.Load(); !r.IsZero() {
@@ -754,6 +772,9 @@ func (device *Device) handlePeerLine(peer *ipcSetPeer, key, value string) error 
 		}
 		peer.endpoint.Lock()
 		defer peer.endpoint.Unlock()
+		if !endpointsEqual(peer.endpoint.val, endpoint) {
+			peer.udpWindow.Store(DefaultUdpWindow)
+		}
 		peer.endpoint.val = endpoint
 
 	case "persistent_keepalive_interval":
@@ -762,6 +783,9 @@ func (device *Device) handlePeerLine(peer *ipcSetPeer, key, value string) error 
 		var secs UintRange
 		if err := secs.FromString16(value); err != nil {
 			return ipcErrorf(ipc.IpcErrorInvalid, "failed to set persistent keepalive interval: %w", err)
+		}
+		if !secs.IsZero() && secs.Min == 0 {
+			return ipcErrorf(ipc.IpcErrorInvalid, "persistent_keepalive_interval range %q must have min >= 1 when non-zero", value)
 		}
 
 		old := peer.persistentKeepaliveInterval.Swap(secs)

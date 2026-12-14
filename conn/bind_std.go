@@ -543,6 +543,8 @@ retry:
 	return err
 }
 
+// SetReservedForEndpoint is a compatibility no-op on StdNetBind; WARP
+// reserved bytes are configured via UAPI per peer and stamped inside device.
 func (s *StdNetBind) SetReservedForEndpoint(destination netip.AddrPort, reserved [3]byte) {
 }
 

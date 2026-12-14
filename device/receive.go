@@ -67,36 +67,32 @@ func (peer *Peer) keepKeyFreshReceiving() {
 	if peer.timers.sentLastMinuteHandshake.Load() {
 		return
 	}
-	rejectAfter := peer.device.rejectAfterTime()
-	threshold := rejectAfter - peer.device.keepaliveTimeout() - peer.device.rekeyTimeout()
-	if threshold <= 0 {
-		threshold = rejectAfter / 2
-	}
 	keypair := peer.keypairs.Current()
-	if keypair != nil && keypair.isInitiator && sinceIncludingSleep(keypair.created) > threshold {
+	if keypair != nil && keypair.isInitiator && sinceIncludingSleep(keypair.created) > keypair.lastMinuteHandshakeThreshold() {
 		peer.timers.sentLastMinuteHandshake.Store(true)
 		peer.SendHandshakeInitiation(false)
 	}
 }
 
 func (device *Device) DeterminePacketTypeAndPadding(packet []byte) (canonicalType uint32, wireType uint32, padding uint32, cip *chacha20.Cipher, ok bool) {
-	s1 := device.paddings.init.Load()
-	s2 := device.paddings.response.Load()
-	s3 := device.paddings.cookie.Load()
-	s4 := device.paddings.transport.Load()
-	h1 := device.headers.init.Load()
-	h2 := device.headers.response.Load()
-	h3 := device.headers.cookie.Load()
-	h4 := device.headers.transport.Load()
-	randomTrailers := device.randomTrailers.Load()
+	cfg := device.loadWireConfig()
+	s1 := cfg.s1
+	s2 := cfg.s2
+	s3 := cfg.s3
+	s4 := cfg.s4
+	h1 := cfg.h1
+	h2 := cfg.h2
+	h3 := cfg.h3
+	h4 := cfg.h4
+	randomTrailers := cfg.randomTrailers
 
 	var typeMask uint32
-	if device.HasHeaderProtection() {
+	if cfg.hasHPK {
 		if len(packet) < HeaderCipherNonceSize {
 			return 0, 0, 0, nil, false
 		}
 		var err error
-		cip, err = device.HeaderProtectionCipher(packet[:HeaderCipherNonceSize])
+		cip, err = cfg.headerProtectionCipher(packet[:HeaderCipherNonceSize])
 		if err != nil || cip == nil {
 			return 0, 0, 0, nil, false
 		}
@@ -164,7 +160,7 @@ func (device *Device) DeterminePacketTypeAndPadding(packet []byte) (canonicalTyp
 		// Disambiguate overlapping S_i != S4 candidates using active indexTable membership.
 		var receiver uint32
 		if cip != nil {
-			peekCip, err := device.HeaderProtectionCipher(packet[:HeaderCipherNonceSize])
+			peekCip, err := cfg.headerProtectionCipher(packet[:HeaderCipherNonceSize])
 			if err == nil && peekCip != nil {
 				var hdr [MessageTransportOffsetCounter]byte
 				peekCip.XORKeyStream(hdr[:], packet[s4:s4+MessageTransportOffsetCounter])
@@ -194,7 +190,7 @@ func (device *Device) DeterminePacketTypeAndPadding(packet []byte) (canonicalTyp
 				msg := scratch[:msgLen]
 				copy(msg, packet[cand.pad:int(cand.pad)+msgLen])
 				if cip != nil {
-					peekCip, err := device.HeaderProtectionCipher(packet[:HeaderCipherNonceSize])
+					peekCip, err := cfg.headerProtectionCipher(packet[:HeaderCipherNonceSize])
 					if err != nil || peekCip == nil {
 						continue
 					}
@@ -206,7 +202,7 @@ func (device *Device) DeterminePacketTypeAndPadding(packet []byte) (canonicalTyp
 			case MessageCookieReplyType:
 				var receiver uint32
 				if cip != nil {
-					peekCip, err := device.HeaderProtectionCipher(packet[:HeaderCipherNonceSize])
+					peekCip, err := cfg.headerProtectionCipher(packet[:HeaderCipherNonceSize])
 					if err == nil && peekCip != nil {
 						var hdr [MessageTransportOffsetCounter]byte
 						peekCip.XORKeyStream(hdr[:], packet[cand.pad:cand.pad+MessageTransportOffsetCounter])
@@ -350,7 +346,7 @@ func (device *Device) RoutineReceiveIncoming(maxBatchSize int, recv conn.Receive
 
 				// check keypair expiry
 
-				if sinceIncludingSleep(keypair.created) > device.rejectAfterTime() {
+				if sinceIncludingSleep(keypair.created) > keypair.rejectAfterTime() {
 					continue
 				}
 
@@ -515,7 +511,7 @@ func (device *Device) RoutineHandshake(id int) {
 
 			// endpoints destination address is the source of the datagram
 
-			if !device.disableCookies.Load() && device.IsUnderLoad() {
+			if !device.loadWireConfig().disableCookies && device.IsUnderLoad() {
 
 				// verify MAC2 field
 

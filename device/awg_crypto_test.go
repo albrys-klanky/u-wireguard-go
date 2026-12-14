@@ -147,8 +147,8 @@ func makeInterceptPair(t *testing.T, name string, deviceAWG []string, clientPeer
 	}
 
 	secrets = [][]byte{srvSk[:], cliSk[:], psk[:]}
-	if key := srvDev.headerProtectionKey.Load(); key != nil && !key.IsZero() {
-		secrets = append(secrets, key[:])
+	if cfg := srvDev.loadWireConfig(); cfg.hasHPK {
+		secrets = append(secrets, cfg.hpk[:])
 	}
 	return srvDev, cliDev, srvTun, cliTun, srvBind, cliBind, secrets
 }

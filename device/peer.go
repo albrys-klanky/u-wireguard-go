@@ -6,6 +6,7 @@
 package device
 
 import (
+	"bytes"
 	"container/list"
 	"crypto/rand"
 	"errors"
@@ -62,6 +63,10 @@ type Peer struct {
 		maxHandshakeAttempts    atomic.Uint32
 		needAnotherKeepalive    atomic.Bool
 		sentLastMinuteHandshake atomic.Bool
+		retransmitDuration      atomic.Int64
+		newHandshakeDuration    atomic.Int64
+		sessionRejectAfter      atomic.Int64
+		zeroKeyMaterialAfter    atomic.Int64
 	}
 
 	state struct {
@@ -302,7 +307,9 @@ func (peer *Peer) Start() {
 	// it's reclaimed after RejectAfterTime*3 of no session and is guaranteed to
 	// be torn down by a matching Stop. A completed handshake re-Mods it.
 	if peer.deleteOnIdle {
-		peer.timers.zeroKeyMaterial.Mod(device.rejectAfterTime() * 3)
+		zkm := device.rejectAfterTime() * 3
+		peer.timers.zeroKeyMaterialAfter.Store(int64(zkm))
+		peer.timers.zeroKeyMaterial.Mod(zkm)
 	}
 }
 
@@ -429,13 +436,32 @@ func (peer *Peer) hasKeyMaterial() bool {
 	return keypairs.previous != nil || keypairs.current != nil || keypairs.next.Load() != nil
 }
 
+func endpointsEqual(a, b conn.Endpoint) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	if sa, ok := a.(*conn.StdNetEndpoint); ok {
+		if sb, ok := b.(*conn.StdNetEndpoint); ok {
+			if sa == nil || sb == nil {
+				return sa == sb
+			}
+			return sa.AddrPort == sb.AddrPort
+		}
+	}
+	ab, bb := a.DstToBytes(), b.DstToBytes()
+	if len(ab) > 0 || len(bb) > 0 {
+		return bytes.Equal(ab, bb)
+	}
+	return a.DstToString() == b.DstToString()
+}
+
 func (peer *Peer) SetEndpointFromPacket(endpoint conn.Endpoint) {
 	peer.endpoint.Lock()
 	defer peer.endpoint.Unlock()
 	if peer.endpoint.disableRoaming {
 		return
 	}
-	if peer.endpoint.val != endpoint {
+	if !endpointsEqual(peer.endpoint.val, endpoint) {
 		peer.udpWindow.Store(DefaultUdpWindow)
 	}
 	peer.endpoint.clearSrcOnTx = false
@@ -545,8 +571,11 @@ func (peer *Peer) updateUDPWindow(packetSize int) uint32 {
 	}
 }
 
-func (peer *Peer) randomTrailer(packetLen int) []byte {
-	if !peer.device.randomTrailers.Load() {
+func (peer *Peer) randomTrailer(cfg *awgWireConfig, packetLen int) []byte {
+	if cfg == nil {
+		cfg = peer.device.loadWireConfig()
+	}
+	if !cfg.randomTrailers {
 		return nil
 	}
 	window := int(peer.udpWindow.Load())
@@ -562,11 +591,14 @@ func (peer *Peer) randomTrailer(packetLen int) []byte {
 	return buf
 }
 
-func (peer *Peer) transportPaddingSize(plaintextLen int, s4 uint32, maxRoom int) int {
+func (peer *Peer) transportPaddingSize(cfg *awgWireConfig, plaintextLen int, s4 uint32, maxRoom int) int {
+	if cfg == nil {
+		cfg = peer.device.loadWireConfig()
+	}
 	packetBaseLen := int(s4) + MessageTransportSize + plaintextLen
 	window := int(peer.updateUDPWindow(packetBaseLen))
 
-	cpa := peer.device.contentPaddingAddition.Load()
+	cpa := cfg.contentPaddingAddition
 	if !cpa.IsZero() {
 		add := int(cpa.PickOne())
 		if maxAllowed := window - packetBaseLen; maxAllowed <= 0 {
@@ -583,7 +615,7 @@ func (peer *Peer) transportPaddingSize(plaintextLen int, s4 uint32, maxRoom int)
 		return add
 	}
 
-	if peer.device.randomTrailers.Load() {
+	if cfg.randomTrailers {
 		avail := window - packetBaseLen
 		if avail <= 0 || maxRoom <= 0 {
 			return 0

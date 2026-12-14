@@ -353,13 +353,13 @@ func TestAWGWireEffectTimersAndKeepalives(t *testing.T) {
 		}
 	})
 
-	// 4. reject_after_time=1 rejects packets encrypted under an expired keypair and forces re-handshake for new traffic.
+	// 4. reject_after_time=2 rejects packets encrypted under an expired keypair and forces re-handshake for new traffic.
 	t.Run("RejectAfterTime", func(t *testing.T) {
 		t.Parallel()
-		_, _, srvTun, cliTun, _, cliBind, _ := makeInterceptPair(t, "timer-reject", []string{"reject_after_time=1", "rekey_after_time=60", "rekey_timeout=1"}, nil, nil)
+		_, _, srvTun, cliTun, _, cliBind, _ := makeInterceptPair(t, "timer-reject", []string{"rekey_after_time=1", "reject_after_time=2", "rekey_timeout=1"}, nil, nil)
 		exchangeOnce(t, srvTun, cliTun, 1, 32)
 
-		// Capture a valid encrypted packet under the active session before expiry.
+		// Capture a valid encrypted packet under the active session immediately (< 1s so no rekey fires yet).
 		cliBind.holdAll.Store(true)
 		cliTun.inbound <- unitIPv4UDPPacket("10.9.0.2", "10.9.0.1", []byte("PRE_EXPIRY_HELD"))
 		var held []packetCaptureRecord
@@ -376,14 +376,14 @@ func TestAWGWireEffectTimersAndKeepalives(t *testing.T) {
 			t.Fatal("failed to capture held transport packet before expiry")
 		}
 
-		// Wait past reject_after_time=1s, then inject the held packet directly — server must drop it.
-		time.Sleep(1200 * time.Millisecond)
+		// Stay idle past reject_after_time=2s (rekey_after_time only checks on send/receive, so keypair stays active until expiry), then inject the held packet — server must drop it.
+		time.Sleep(2200 * time.Millisecond)
 		if err := cliBind.rawInject(held[0].payload, held[0].ep); err != nil {
 			t.Fatalf("rawInject held packet: %v", err)
 		}
 		select {
 		case unexpected := <-srvTun.packetsOut:
-			t.Fatalf("expired-session packet unexpectedly accepted after reject_after_time=1s: %x", unexpected)
+			t.Fatalf("expired-session packet unexpectedly accepted after reject_after_time=2s: %x", unexpected)
 		case <-time.After(150 * time.Millisecond):
 		}
 
@@ -397,7 +397,7 @@ func TestAWGWireEffectTimersAndKeepalives(t *testing.T) {
 			}
 		}
 		if initCount < 2 {
-			t.Fatalf("expected >= 2 handshake initiations after reject_after_time=1s, got %d", initCount)
+			t.Fatalf("expected >= 2 handshake initiations after reject_after_time=2s, got %d", initCount)
 		}
 	})
 
@@ -456,7 +456,8 @@ func TestCleanWGWireIdentity(t *testing.T) {
 
 	_, cliDev, srvTun, cliTun, srvBind, cliBind, _ := makeInterceptPair(t, "clean-wg-identity", nil, nil, nil)
 
-	if cliDev.HasHeaderProtection() || cliDev.randomTrailers.Load() || !cliDev.contentPaddingAddition.Load().IsZero() {
+	cfg := cliDev.loadWireConfig()
+	if cfg.hasHPK || cfg.randomTrailers || !cfg.contentPaddingAddition.IsZero() {
 		t.Fatal("default clean WG device unexpectedly enabled AWG obfuscation state")
 	}
 

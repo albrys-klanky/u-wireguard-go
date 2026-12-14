@@ -71,36 +71,21 @@ type Device struct {
 	priorityMsgFn      atomic.Pointer[PeerPriorityMessageFunc]  // returns a priority message to be sent around session establishment, nil if unset
 	endpointResolverFn atomic.Pointer[PeerEndpointResolverFunc] // resolves candidate endpoints on handshake initiation, nil if unset
 
-	headers struct {
-		init      atomicUintRange
-		response  atomicUintRange
-		cookie    atomicUintRange
-		transport atomicUintRange
-	}
-	paddings struct {
-		init      atomic.Uint32
-		response  atomic.Uint32
-		cookie    atomic.Uint32
-		transport atomic.Uint32
-	}
-	junk struct {
+	wireConfig  atomic.Pointer[awgWireConfig]
+	junk        struct {
 		count atomic.Uint32
 		min   atomic.Uint32
 		max   atomic.Uint32
 	}
-	ipackets               [5]atomic.Pointer[cpsChain]
-	headerProtectionKey    atomic.Pointer[HeaderCipherKey]
-	contentPaddingAddition atomicUintRange
-	timings                struct {
+	ipackets [5]atomic.Pointer[cpsChain]
+	timings  struct {
 		rekeyAfterTimeSec    atomicUintRange
 		rekeyTimeoutSec      atomicUintRange
 		rejectAfterTimeSec   atomicUintRange
 		keepaliveTimeoutSec  atomicUintRange
 		maxHandshakeAttempts atomicUintRange
 	}
-	randomTrailers atomic.Bool
-	disableCookies atomic.Bool
-	hasReserved    atomic.Bool
+	hasReserved atomic.Bool
 
 	rate struct {
 		underLoadUntil atomic.Int64
@@ -350,10 +335,7 @@ func NewDevice(ctx context.Context, tunDevice tun.Device, bind conn.Bind, logger
 	}
 	device.tun.mtu.Store(int32(mtu))
 	device.peers.keyMap = make(map[NoisePublicKey]*Peer)
-	device.headers.init.Store(UintRange{Min: MessageInitiationType, Max: MessageInitiationType})
-	device.headers.response.Store(UintRange{Min: MessageResponseType, Max: MessageResponseType})
-	device.headers.cookie.Store(UintRange{Min: MessageCookieReplyType, Max: MessageCookieReplyType})
-	device.headers.transport.Store(UintRange{Min: MessageTransportType, Max: MessageTransportType})
+	device.wireConfig.Store(defaultWireConfig)
 	device.rate.limiter.Init()
 	device.indexTable.Init()
 
@@ -955,8 +937,11 @@ func (device *Device) IPackets() ([][]byte, error) {
 	return packets, nil
 }
 
-func (device *Device) randomTrailer(packetLen int) []byte {
-	if !device.randomTrailers.Load() {
+func (device *Device) randomTrailer(cfg *awgWireConfig, packetLen int) []byte {
+	if cfg == nil {
+		cfg = device.loadWireConfig()
+	}
+	if !cfg.randomTrailers {
 		return nil
 	}
 	window := int(DefaultUdpWindow)
@@ -972,17 +957,21 @@ func (device *Device) randomTrailer(packetLen int) []byte {
 	return buf
 }
 
-func (device *Device) outboundBufferAllocSize(plaintextLen int, s4 uint32) (int, bool) {
+func (device *Device) outboundBufferAllocSize(plaintextLen int, cfg *awgWireConfig) (int, bool) {
+	if cfg == nil {
+		cfg = device.loadWireConfig()
+	}
+	s4 := cfg.s4
 	base := MessageEncapsulatingTransportSize + int(s4) + MessageTransportSize + plaintextLen
 	if base > MaxMessageSize {
 		return 0, false
 	}
 	extra := PaddingMultiple
-	if cpa := device.contentPaddingAddition.Load(); !cpa.IsZero() {
+	if cpa := cfg.contentPaddingAddition; !cpa.IsZero() {
 		if int(cpa.Max) > extra {
 			extra = int(cpa.Max)
 		}
-	} else if device.randomTrailers.Load() {
+	} else if cfg.randomTrailers {
 		window := max(int(DefaultUdpWindow), int(device.tun.mtu.Load())+int(s4)+MessageTransportSize)
 		packetBase := int(s4) + MessageTransportSize + plaintextLen
 		if diff := window - packetBase; diff > extra {
