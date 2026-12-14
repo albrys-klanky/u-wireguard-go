@@ -7,14 +7,16 @@ package device
 
 import (
 	"container/list"
+	"crypto/rand"
 	"errors"
+	randv2 "math/rand/v2"
 	"net/netip"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/sagernet/wireguard-go/conn"
+	"github.com/albrys-klanky/u-wireguard-go/conn"
 )
 
 type Peer struct {
@@ -57,6 +59,7 @@ type Peer struct {
 		zeroKeyMaterial         *Timer
 		persistentKeepalive     *Timer
 		handshakeAttempts       atomic.Uint32
+		maxHandshakeAttempts    atomic.Uint32
 		needAnotherKeepalive    atomic.Bool
 		sentLastMinuteHandshake atomic.Bool
 	}
@@ -80,7 +83,38 @@ type Peer struct {
 
 	cookieGenerator             CookieGenerator
 	trieEntries                 list.List
-	persistentKeepaliveInterval atomic.Uint32
+	persistentKeepaliveInterval atomicUintRange
+	udpWindow                   atomic.Uint32
+	reservedPacked              atomic.Uint32 // bits 0..23: 3 reserved bytes, bit 24: enabled
+}
+
+func (peer *Peer) getReserved() ([3]byte, bool) {
+	v := peer.reservedPacked.Load()
+	if v&(1<<24) == 0 {
+		return [3]byte{}, false
+	}
+	return [3]byte{byte(v), byte(v >> 8), byte(v >> 16)}, true
+}
+
+func (peer *Peer) hasReserved() bool {
+	return peer.reservedPacked.Load()&(1<<24) != 0
+}
+
+func (peer *Peer) setReserved(r [3]byte) {
+	if r == [3]byte{} {
+		peer.reservedPacked.Store(0)
+		return
+	}
+	v := uint32(r[0]) | (uint32(r[1]) << 8) | (uint32(r[2]) << 16) | (1 << 24)
+	peer.reservedPacked.Store(v)
+}
+
+func (peer *Peer) persistentKeepaliveDuration() time.Duration {
+	r := peer.persistentKeepaliveInterval.Load()
+	if r.IsZero() {
+		return 0
+	}
+	return time.Duration(r.PickOne()) * time.Second
 }
 
 func (device *Device) NewPeer(pk NoisePublicKey) (*Peer, error) {
@@ -105,6 +139,7 @@ func (device *Device) NewPeer(pk NoisePublicKey) (*Peer, error) {
 
 	peer.cookieGenerator.Init(pk)
 	peer.device = device
+	peer.udpWindow.Store(DefaultUdpWindow)
 	peer.queue.outbound = newAutodrainingOutboundQueue(device)
 	peer.queue.inbound = newAutodrainingInboundQueue(device)
 	peer.queue.staged = make(chan *QueueOutboundElementsContainer, QueueStagedSize)
@@ -244,7 +279,7 @@ func (peer *Peer) Start() {
 	peer.queuedOutboundPackets.Store(0)
 
 	peer.handshake.mutex.Lock()
-	peer.handshake.lastSentHandshake = time.Now().Add(-(RekeyTimeout + time.Second))
+	peer.handshake.lastSentHandshake = time.Now().Add(-(device.rekeyTimeout() + time.Second))
 	peer.handshake.mutex.Unlock()
 
 	peer.device.queue.encryption.wg.Add(1) // keep encryption queue open for our writes
@@ -267,7 +302,7 @@ func (peer *Peer) Start() {
 	// it's reclaimed after RejectAfterTime*3 of no session and is guaranteed to
 	// be torn down by a matching Stop. A completed handshake re-Mods it.
 	if peer.deleteOnIdle {
-		peer.timers.zeroKeyMaterial.Mod(RejectAfterTime * 3)
+		peer.timers.zeroKeyMaterial.Mod(device.rejectAfterTime() * 3)
 	}
 }
 
@@ -310,7 +345,7 @@ func (peer *Peer) ExpireCurrentKeypairs() {
 	handshake.mutex.Lock()
 	peer.device.indexTable.Delete(handshake.localIndex)
 	handshake.Clear()
-	peer.handshake.lastSentHandshake = time.Now().Add(-(RekeyTimeout + time.Second))
+	peer.handshake.lastSentHandshake = time.Now().Add(-(peer.device.rekeyTimeout() + time.Second))
 	handshake.mutex.Unlock()
 
 	keypairs := &peer.keypairs
@@ -400,6 +435,9 @@ func (peer *Peer) SetEndpointFromPacket(endpoint conn.Endpoint) {
 	if peer.endpoint.disableRoaming {
 		return
 	}
+	if peer.endpoint.val != endpoint {
+		peer.udpWindow.Store(DefaultUdpWindow)
+	}
 	peer.endpoint.clearSrcOnTx = false
 	peer.endpoint.val = endpoint
 }
@@ -462,12 +500,18 @@ func (peer *Peer) sendHandshakeBuffers(buffers [][]byte, candidates []conn.Endpo
 	var firstErr error
 	sent := false
 	for _, endpoint := range endpoints {
-		err := peer.device.net.bind.Send(buffers, endpoint, MessageEncapsulatingTransportSize)
-		if err == nil {
+		var sendErr error
+		for _, pkt := range buffers {
+			sendErr = peer.device.net.bind.Send([][]byte{pkt}, endpoint, MessageEncapsulatingTransportSize)
+			if sendErr != nil {
+				break
+			}
+		}
+		if sendErr == nil {
 			sent = true
 			peer.txBytes.Add(totalLen)
 		} else if firstErr == nil {
-			firstErr = err
+			firstErr = sendErr
 		}
 	}
 	if sent {
@@ -483,4 +527,80 @@ func (peer *Peer) markEndpointSrcForClearing() {
 		return
 	}
 	peer.endpoint.clearSrcOnTx = true
+}
+
+func (peer *Peer) updateUDPWindow(packetSize int) uint32 {
+	if packetSize <= 0 {
+		return peer.udpWindow.Load()
+	}
+	target := uint32(packetSize)
+	for {
+		cur := peer.udpWindow.Load()
+		if target <= cur {
+			return cur
+		}
+		if peer.udpWindow.CompareAndSwap(cur, target) {
+			return target
+		}
+	}
+}
+
+func (peer *Peer) randomTrailer(packetLen int) []byte {
+	if !peer.device.randomTrailers.Load() {
+		return nil
+	}
+	window := int(peer.udpWindow.Load())
+	if window <= packetLen {
+		return nil
+	}
+	n := int(randv2.Uint64N(uint64(window - packetLen)))
+	if n == 0 {
+		return nil
+	}
+	buf := make([]byte, n)
+	_, _ = rand.Read(buf)
+	return buf
+}
+
+func (peer *Peer) transportPaddingSize(plaintextLen int, s4 uint32, maxRoom int) int {
+	packetBaseLen := int(s4) + MessageTransportSize + plaintextLen
+	window := int(peer.updateUDPWindow(packetBaseLen))
+
+	cpa := peer.device.contentPaddingAddition.Load()
+	if !cpa.IsZero() {
+		add := int(cpa.PickOne())
+		if maxAllowed := window - packetBaseLen; maxAllowed <= 0 {
+			add = 0
+		} else if add > maxAllowed {
+			add = maxAllowed
+		}
+		if add > maxRoom {
+			add = maxRoom
+		}
+		if add < 0 {
+			return 0
+		}
+		return add
+	}
+
+	if peer.device.randomTrailers.Load() {
+		avail := window - packetBaseLen
+		if avail <= 0 || maxRoom <= 0 {
+			return 0
+		}
+		add := int(randv2.Uint64N(uint64(avail)))
+		if add > maxRoom {
+			add = maxRoom
+		}
+		return add
+	}
+
+	pad := calculatePaddingSize(plaintextLen, int(peer.device.tun.mtu.Load()))
+	if pad > maxRoom {
+		pad = maxRoom
+	}
+	if pad < 0 {
+		return 0
+	}
+	return pad
 }

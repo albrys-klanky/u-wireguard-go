@@ -7,7 +7,9 @@ package device
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
+	randv2 "math/rand/v2"
 	"net/netip"
 	"runtime"
 	"sync"
@@ -16,10 +18,10 @@ import (
 
 	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/pause"
-	"github.com/sagernet/wireguard-go/conn"
-	"github.com/sagernet/wireguard-go/ratelimiter"
-	"github.com/sagernet/wireguard-go/rwcancel"
-	"github.com/sagernet/wireguard-go/tun"
+	"github.com/albrys-klanky/u-wireguard-go/conn"
+	"github.com/albrys-klanky/u-wireguard-go/ratelimiter"
+	"github.com/albrys-klanky/u-wireguard-go/rwcancel"
+	"github.com/albrys-klanky/u-wireguard-go/tun"
 )
 
 type Device struct {
@@ -68,6 +70,37 @@ type Device struct {
 	peerStateFn        atomic.Pointer[PeerSessionStateFunc]     // observes peer session state changes, nil if unset
 	priorityMsgFn      atomic.Pointer[PeerPriorityMessageFunc]  // returns a priority message to be sent around session establishment, nil if unset
 	endpointResolverFn atomic.Pointer[PeerEndpointResolverFunc] // resolves candidate endpoints on handshake initiation, nil if unset
+
+	headers struct {
+		init      atomicUintRange
+		response  atomicUintRange
+		cookie    atomicUintRange
+		transport atomicUintRange
+	}
+	paddings struct {
+		init      atomic.Uint32
+		response  atomic.Uint32
+		cookie    atomic.Uint32
+		transport atomic.Uint32
+	}
+	junk struct {
+		count atomic.Uint32
+		min   atomic.Uint32
+		max   atomic.Uint32
+	}
+	ipackets               [5]atomic.Pointer[cpsChain]
+	headerProtectionKey    atomic.Pointer[HeaderCipherKey]
+	contentPaddingAddition atomicUintRange
+	timings                struct {
+		rekeyAfterTimeSec    atomicUintRange
+		rekeyTimeoutSec      atomicUintRange
+		rejectAfterTimeSec   atomicUintRange
+		keepaliveTimeoutSec  atomicUintRange
+		maxHandshakeAttempts atomicUintRange
+	}
+	randomTrailers atomic.Bool
+	disableCookies atomic.Bool
+	hasReserved    atomic.Bool
 
 	rate struct {
 		underLoadUntil atomic.Int64
@@ -203,7 +236,7 @@ func (device *Device) upLocked() error {
 	device.peers.RUnlock()
 	for _, peer := range peers {
 		peer.Start()
-		if peer.persistentKeepaliveInterval.Load() > 0 {
+		if !peer.persistentKeepaliveInterval.Load().IsZero() {
 			peer.SendKeepalive()
 		}
 	}
@@ -275,6 +308,7 @@ func (device *Device) SetPrivateKey(sk NoisePrivateKey) error {
 			peer.handshake.mutex.RLock()
 		}
 	}
+	device.recomputeHasReservedLocked()
 
 	// update key material
 
@@ -316,6 +350,10 @@ func NewDevice(ctx context.Context, tunDevice tun.Device, bind conn.Bind, logger
 	}
 	device.tun.mtu.Store(int32(mtu))
 	device.peers.keyMap = make(map[NoisePublicKey]*Peer)
+	device.headers.init.Store(UintRange{Min: MessageInitiationType, Max: MessageInitiationType})
+	device.headers.response.Store(UintRange{Min: MessageResponseType, Max: MessageResponseType})
+	device.headers.cookie.Store(UintRange{Min: MessageCookieReplyType, Max: MessageCookieReplyType})
+	device.headers.transport.Store(UintRange{Min: MessageTransportType, Max: MessageTransportType})
 	device.rate.limiter.Init()
 	device.indexTable.Init()
 
@@ -434,6 +472,7 @@ func (device *Device) RemovePeer(key NoisePublicKey) {
 	peer, ok := device.peers.keyMap[key]
 	if ok {
 		removePeerLocked(device, peer, key)
+		device.recomputeHasReservedLocked()
 	}
 }
 
@@ -446,6 +485,7 @@ func (device *Device) RemoveAllPeers() {
 	}
 
 	device.peers.keyMap = make(map[NoisePublicKey]*Peer)
+	device.hasReserved.Store(false)
 }
 
 // RemoveMatchingPeers removes all peers for which shouldRemove returns true.
@@ -460,6 +500,9 @@ func (device *Device) RemoveMatchingPeers(shouldRemove func(NoisePublicKey) bool
 			removePeerLocked(device, peer, key)
 			numRemoved++
 		}
+	}
+	if numRemoved > 0 {
+		device.recomputeHasReservedLocked()
 	}
 	return numRemoved
 }
@@ -668,11 +711,12 @@ func (device *Device) SendKeepalivesToPeersWithCurrentKeypair() {
 	// CreateMessageInitiation which acquires staticIdentity.RLock; holding
 	// peers.RLock across that path would invert the
 	// staticIdentity < peers hierarchy (see lock-ordering.md).
+	rejectAfter := device.rejectAfterTime()
 	var peers []*Peer
 	device.peers.RLock()
 	for _, peer := range device.peers.keyMap {
 		peer.keypairs.RLock()
-		sendKeepalive := peer.keypairs.current != nil && sinceIncludingSleep(peer.keypairs.current.created) <= RejectAfterTime
+		sendKeepalive := peer.keypairs.current != nil && sinceIncludingSleep(peer.keypairs.current.created) <= rejectAfter
 		peer.keypairs.RUnlock()
 		if sendKeepalive {
 			peers = append(peers, peer)
@@ -813,4 +857,141 @@ func (device *Device) BindClose() error {
 	err := closeBindLocked(device)
 	device.net.Unlock()
 	return err
+}
+
+// Must hold device.peers.Lock() or device.peers.RLock()
+func (device *Device) recomputeHasReservedLocked() {
+	for _, peer := range device.peers.keyMap {
+		if peer.hasReserved() {
+			device.hasReserved.Store(true)
+			return
+		}
+	}
+	device.hasReserved.Store(false)
+}
+
+func (device *Device) rekeyAfterTime() time.Duration {
+	if r := device.timings.rekeyAfterTimeSec.Load(); !r.IsZero() {
+		return time.Duration(r.PickOne()) * time.Second
+	}
+	return RekeyAfterTime
+}
+
+func (device *Device) rekeyTimeout() time.Duration {
+	if r := device.timings.rekeyTimeoutSec.Load(); !r.IsZero() {
+		return time.Duration(r.PickOne()) * time.Second
+	}
+	return RekeyTimeout
+}
+
+func (device *Device) rejectAfterTime() time.Duration {
+	if r := device.timings.rejectAfterTimeSec.Load(); !r.IsZero() {
+		return time.Duration(r.PickOne()) * time.Second
+	}
+	return RejectAfterTime
+}
+
+func (device *Device) keepaliveTimeout() time.Duration {
+	if r := device.timings.keepaliveTimeoutSec.Load(); !r.IsZero() {
+		return time.Duration(r.PickOne()) * time.Second
+	}
+	return KeepaliveTimeout
+}
+
+func (device *Device) maxHandshakeAttempts() uint32 {
+	if r := device.timings.maxHandshakeAttempts.Load(); !r.IsZero() {
+		return r.PickOne()
+	}
+	return MaxTimerHandshakes
+}
+
+func (device *Device) JunkPackets() ([][]byte, error) {
+	count := int(device.junk.count.Load())
+	if count <= 0 {
+		return nil, nil
+	}
+	minSize := int(device.junk.min.Load())
+	maxSize := int(device.junk.max.Load())
+	if maxSize < minSize {
+		maxSize = minSize
+	}
+	const maxPayload = MaxMessageSize - MessageEncapsulatingTransportSize
+	if minSize > maxPayload {
+		minSize = maxPayload
+	}
+	if maxSize > maxPayload {
+		maxSize = maxPayload
+	}
+	packets := make([][]byte, 0, count)
+	for i := 0; i < count; i++ {
+		length := minSize
+		if maxSize > minSize {
+			length += int(randv2.Uint64N(uint64(maxSize - minSize + 1)))
+		}
+		buf := make([]byte, MessageEncapsulatingTransportSize+length)
+		if length > 0 {
+			if _, err := rand.Read(buf[MessageEncapsulatingTransportSize:]); err != nil {
+				return nil, err
+			}
+		}
+		packets = append(packets, buf)
+	}
+	return packets, nil
+}
+
+func (device *Device) IPackets() ([][]byte, error) {
+	var packets [][]byte
+	for i := range device.ipackets {
+		chain := device.ipackets[i].Load()
+		if chain == nil {
+			continue
+		}
+		pkt, err := chain.Generate()
+		if err != nil {
+			return nil, err
+		}
+		packets = append(packets, pkt)
+	}
+	return packets, nil
+}
+
+func (device *Device) randomTrailer(packetLen int) []byte {
+	if !device.randomTrailers.Load() {
+		return nil
+	}
+	window := int(DefaultUdpWindow)
+	if window <= packetLen {
+		return nil
+	}
+	n := int(randv2.Uint64N(uint64(window - packetLen)))
+	if n == 0 {
+		return nil
+	}
+	buf := make([]byte, n)
+	_, _ = rand.Read(buf)
+	return buf
+}
+
+func (device *Device) outboundBufferAllocSize(plaintextLen int, s4 uint32) (int, bool) {
+	base := MessageEncapsulatingTransportSize + int(s4) + MessageTransportSize + plaintextLen
+	if base > MaxMessageSize {
+		return 0, false
+	}
+	extra := PaddingMultiple
+	if cpa := device.contentPaddingAddition.Load(); !cpa.IsZero() {
+		if int(cpa.Max) > extra {
+			extra = int(cpa.Max)
+		}
+	} else if device.randomTrailers.Load() {
+		window := max(int(DefaultUdpWindow), int(device.tun.mtu.Load())+int(s4)+MessageTransportSize)
+		packetBase := int(s4) + MessageTransportSize + plaintextLen
+		if diff := window - packetBase; diff > extra {
+			extra = diff
+		}
+	}
+	alloc := base + extra
+	if alloc > MaxMessageSize {
+		alloc = MaxMessageSize
+	}
+	return alloc, true
 }

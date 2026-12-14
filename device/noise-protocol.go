@@ -12,8 +12,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/sagernet/wireguard-go/conn"
-	"github.com/sagernet/wireguard-go/tai64n"
+	"github.com/albrys-klanky/u-wireguard-go/conn"
+	"github.com/albrys-klanky/u-wireguard-go/tai64n"
 	"golang.org/x/crypto/blake2s"
 	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/poly1305"
@@ -288,7 +288,7 @@ func (device *Device) CreateMessageInitiation(peer *Peer) (*MessageInitiation, e
 	handshake.mixHash(handshake.remoteStatic[:])
 
 	msg := MessageInitiation{
-		Type:      MessageInitiationType,
+		Type:      device.headers.init.Load().PickOne(),
 		Ephemeral: handshake.localEphemeral.publicKey(),
 	}
 
@@ -344,7 +344,7 @@ func (device *Device) ConsumeMessageInitiation(msg *MessageInitiation, endpoint 
 		chainKey [blake2s.Size]byte
 	)
 
-	if msg.Type != MessageInitiationType {
+	if !device.headers.init.Load().Contains(msg.Type) {
 		return nil
 	}
 
@@ -471,7 +471,7 @@ func (device *Device) CreateMessageResponse(peer *Peer) (*MessageResponse, error
 	}
 
 	var msg MessageResponse
-	msg.Type = MessageResponseType
+	msg.Type = device.headers.response.Load().PickOne()
 	msg.Sender = handshake.localIndex
 	msg.Receiver = handshake.remoteIndex
 
@@ -521,7 +521,7 @@ func (device *Device) CreateMessageResponse(peer *Peer) (*MessageResponse, error
 }
 
 func (device *Device) ConsumeMessageResponse(msg *MessageResponse) *Peer {
-	if msg.Type != MessageResponseType {
+	if !device.headers.response.Load().Contains(msg.Type) {
 		return nil
 	}
 

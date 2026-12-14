@@ -16,7 +16,6 @@ import (
 	"sync"
 	"syscall"
 
-	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/control"
 	M "github.com/sagernet/sing/common/metadata"
 	"golang.org/x/net/ipv4"
@@ -37,12 +36,10 @@ var _ Bind = (*StdNetBind)(nil)
 // methods for sending and receiving multiple datagrams per-syscall. See the
 // proposal in https://github.com/golang/go/issues/45886#issuecomment-1218301564.
 type StdNetBind struct {
-	externalControl     control.Func
-	egressProvider      EgressProvider
-	onRead              func(size int)
-	onWrite             func(size int)
-	reservedAccess      sync.RWMutex
-	reservedForEndpoint map[netip.AddrPort][3]uint8
+	externalControl control.Func
+	egressProvider  EgressProvider
+	onRead          func(size int)
+	onWrite         func(size int)
 
 	mu            sync.Mutex // protects all fields except as specified
 	ipv4          *net.UDPConn
@@ -68,8 +65,7 @@ type StdNetBind struct {
 
 func NewStdNetBind(externalControl control.Func) Bind {
 	return &StdNetBind{
-		externalControl:     externalControl,
-		reservedForEndpoint: make(map[netip.AddrPort][3]uint8),
+		externalControl: externalControl,
 
 		udpAddrPool: sync.Pool{
 			New: func() any {
@@ -278,9 +274,6 @@ again:
 				return 0, err
 			}
 			sizes[0] = dataLength
-			if dataLength > 3 {
-				common.ClearArray(bufs[0][1:4])
-			}
 			endpoints[0] = &StdNetEndpoint{AddrPort: source}
 			return 1, nil
 		})
@@ -383,9 +376,6 @@ func (s *StdNetBind) receiveIP(
 		sizes[i] = msg.N
 		if sizes[i] == 0 {
 			continue
-		}
-		if msg.N > 3 {
-			common.ClearArray(bufs[i][1:4])
 		}
 		ep := &StdNetEndpoint{AddrPort: M.AddrPortFromNet(msg.Addr)} // TODO: remove allocation
 		getSrcFromControl(msg.OOB[:msg.NN], ep)
@@ -511,16 +501,6 @@ func (s *StdNetBind) Send(bufs [][]byte, endpoint Endpoint, offset int) error {
 		retried bool
 		err     error
 	)
-	s.reservedAccess.RLock()
-	reserved, reservedLoaded := s.reservedForEndpoint[standardEndpoint.AddrPort]
-	s.reservedAccess.RUnlock()
-	if reservedLoaded {
-		for _, buf := range bufs {
-			if len(buf) > offset+3 {
-				copy(buf[offset+1:offset+4], reserved[:])
-			}
-		}
-	}
 	if s.egressProvider != nil {
 		memberConn := s.egressProvider.LookupEgress(standardEndpoint.AddrPort)
 		if memberConn != nil {
@@ -564,9 +544,6 @@ retry:
 }
 
 func (s *StdNetBind) SetReservedForEndpoint(destination netip.AddrPort, reserved [3]byte) {
-	s.reservedAccess.Lock()
-	s.reservedForEndpoint[destination] = reserved
-	s.reservedAccess.Unlock()
 }
 
 func (s *StdNetBind) send(conn *net.UDPConn, pc batchWriter, msgs []ipv6.Message) error {
@@ -626,7 +603,8 @@ func coalesceMessages(addr *net.UDPAddr, ep *StdNetEndpoint, bufs [][]byte, offs
 		buf = buf[offset:]
 		if i > 0 {
 			msgLen := len(buf)
-			if msgLen+totalLen <= maxPayloadLen &&
+			if gsoSize > 0 && msgLen > 0 &&
+				msgLen+totalLen <= maxPayloadLen &&
 				msgLen <= gsoSize &&
 				dgramCnt < udpSegmentMaxDatagrams &&
 				!endBatch {
