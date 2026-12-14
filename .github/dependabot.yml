@@ -1,0 +1,14 @@
+version: 2
+updates:
+  # Dependabot version updates for Go dependencies are intentionally disabled so the fork
+  # tracks SagerNet/wireguard-go + u-sing-box dependency pins deliberately; GitHub security
+  # updates are triaged per PR.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    target-branch: "u-main"
+    schedule:
+      interval: "weekly"
+    groups:
+      actions:
+        patterns:
+          - "*"
