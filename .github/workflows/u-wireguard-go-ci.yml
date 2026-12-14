@@ -25,13 +25,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: 1
           persist-credentials: false
 
       - name: Setup Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.26.12'
+          go-version: '1.26.x'
           cache: true
           cache-dependency-path: 'go.sum'
 
@@ -58,6 +58,24 @@ jobs:
           set -euo pipefail
           go vet ./...
           go build ./conn/... ./device/... ./ipc/... ./ratelimiter/... ./replay/... ./rwcancel/... ./tai64n/... ./tun/...
+
+      - name: Cross-OS build and vet check
+        shell: bash
+        run: |
+          set -euo pipefail
+          for target in windows/amd64 darwin/amd64 darwin/arm64 linux/arm64 freebsd/amd64; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            echo "=== Checking ${GOOS}/${GOARCH} ==="
+            GOOS="${GOOS}" GOARCH="${GOARCH}" go build ./conn/... ./device/... ./ipc/... ./ratelimiter/... ./replay/... ./rwcancel/... ./tai64n/... ./tun/...
+            if [ "${GOOS}" = "windows" ]; then
+              GOOS="${GOOS}" GOARCH="${GOARCH}" go vet ./device/...
+              # Upstream conn/winrio and conn/bind_windows use Win32 pointer arithmetic and unkeyed GUID literals.
+              GOOS="${GOOS}" GOARCH="${GOARCH}" go vet -unsafeptr=false -composites=false ./conn/...
+            else
+              GOOS="${GOOS}" GOARCH="${GOARCH}" go vet ./conn/... ./device/...
+            fi
+          done
 
       - name: Run race-enabled unit tests
         shell: bash
