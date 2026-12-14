@@ -6,6 +6,7 @@
 package device
 
 import (
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -15,9 +16,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/sagernet/wireguard-go/conn"
-	"github.com/sagernet/wireguard-go/tun"
+	"github.com/albrys-klanky/u-wireguard-go/conn"
+	"github.com/albrys-klanky/u-wireguard-go/tun"
 	"golang.org/x/crypto/chacha20poly1305"
+	"golang.org/x/crypto/poly1305"
 	"golang.org/x/net/ipv4"
 	"golang.org/x/net/ipv6"
 )
@@ -50,12 +52,14 @@ type QueueOutboundElement struct {
 	buffer []byte // sing-allocated buffer holding the packet data
 	// packet is always a slice of "buffer". The starting offset in buffer
 	// is either:
-	//  a) MessageEncapsulatingTransportSize+MessageTransportHeaderSize (plaintext)
+	//  a) MessageEncapsulatingTransportSize+padding+MessageTransportHeaderSize (plaintext)
 	//  b) 0 (post-encryption)
-	packet  []byte
-	nonce   uint64   // nonce for encryption
-	keypair *Keypair // keypair for encryption
-	peer    *Peer    // related peer
+	packet      []byte
+	nonce       uint64   // nonce for encryption
+	keypair     *Keypair // keypair for encryption
+	peer        *Peer    // related peer
+	padding     uint32   // S4 transport prefix bytes allocated ahead of header
+	isKeepalive bool     // true for keepalive packets (zero plaintext)
 }
 
 type QueueOutboundElementsContainer struct {
@@ -72,6 +76,8 @@ func (device *Device) NewOutboundElement() *QueueOutboundElement {
 	elem := device.GetOutboundElement()
 	elem.buffer = device.GetOutboundBuffer(MaxMessageSize)
 	elem.nonce = 0
+	elem.padding = 0
+	elem.isKeepalive = false
 	// keypair and peer were cleared (if necessary) by clearPointers.
 	return elem
 }
@@ -85,13 +91,25 @@ func (elem *QueueOutboundElement) clearPointers() {
 	elem.packet = nil
 	elem.keypair = nil
 	elem.peer = nil
+	elem.padding = 0
+	elem.isKeepalive = false
 }
 
 /* Queues a keepalive if no packets are queued for peer
  */
 func (peer *Peer) SendKeepalive() {
 	if len(peer.queue.staged) == 0 && peer.isRunning.Load() {
+		s4 := peer.device.loadWireConfig().s4
 		elem := peer.device.NewOutboundElement()
+		contentOffset := MessageEncapsulatingTransportSize + int(s4) + MessageTransportHeaderSize
+		if contentOffset+poly1305.TagSize > len(elem.buffer) {
+			peer.device.PutOutboundBuffer(elem.buffer)
+			peer.device.PutOutboundElement(elem)
+			return
+		}
+		elem.padding = s4
+		elem.isKeepalive = true
+		elem.packet = elem.buffer[contentOffset:contentOffset]
 		elemsContainer := peer.device.GetOutboundElementsContainer()
 		elemsContainer.elems = append(elemsContainer.elems, elem)
 		select {
@@ -116,7 +134,7 @@ func (peer *Peer) SendPriorityMessage() {
 		return
 	}
 	keypair := peer.keypairs.Current()
-	if keypair == nil || keypair.sendNonce.Load() >= RejectAfterMessages || sinceIncludingSleep(keypair.created) >= RejectAfterTime {
+	if keypair == nil || keypair.sendNonce.Load() >= RejectAfterMessages || sinceIncludingSleep(keypair.created) >= keypair.rejectAfterTime() {
 		// SendStagedPackets initializes a handshake when the keypair is invalid,
 		// but we explicitly avoid that here. A priority message is only intended
 		// to flow around symmetric session establishment, but it should never
@@ -137,6 +155,8 @@ func (peer *Peer) SendPriorityMessage() {
 	}
 
 	// get pooled elements
+	s4 := peer.device.loadWireConfig().s4
+	offset := MessageEncapsulatingTransportSize + int(s4) + MessageTransportHeaderSize
 	elem := peer.device.NewOutboundElement()
 	elemsContainer := peer.device.GetOutboundElementsContainer()
 	elemsContainer.elems = append(elemsContainer.elems, elem)
@@ -149,9 +169,15 @@ func (peer *Peer) SendPriorityMessage() {
 		}
 	}()
 
+	if offset+len(msg)+poly1305.TagSize > len(elem.buffer) {
+		peer.device.log.Verbosef("%v - Failed to queue priority message due to S4 overflow", peer)
+		return
+	}
+
 	// initialize outbound element
-	const offset = MessageEncapsulatingTransportSize + MessageTransportHeaderSize
 	n := copy(elem.buffer[offset:], msg)
+	elem.padding = s4
+	elem.isKeepalive = false
 	elem.packet = elem.buffer[offset : offset+n]
 	elem.peer = peer
 	elem.nonce = keypair.sendNonce.Add(1) - 1
@@ -176,15 +202,16 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
 		peer.timers.handshakeAttempts.Store(0)
 	}
 
+	rekeyTimeout := peer.device.rekeyTimeout()
 	peer.handshake.mutex.RLock()
-	if sinceIncludingSleep(peer.handshake.lastSentHandshake) < RekeyTimeout {
+	if sinceIncludingSleep(peer.handshake.lastSentHandshake) < rekeyTimeout {
 		peer.handshake.mutex.RUnlock()
 		return nil
 	}
 	peer.handshake.mutex.RUnlock()
 
 	peer.handshake.mutex.Lock()
-	if sinceIncludingSleep(peer.handshake.lastSentHandshake) < RekeyTimeout {
+	if sinceIncludingSleep(peer.handshake.lastSentHandshake) < rekeyTimeout {
 		peer.handshake.mutex.Unlock()
 		return nil
 	}
@@ -201,18 +228,65 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
 		return err
 	}
 
-	buf := make([]byte, MessageEncapsulatingTransportSize+MessageInitiationSize)
-	packet := buf[MessageEncapsulatingTransportSize:]
+	cfg := peer.device.loadWireConfig()
+	s1 := int(cfg.s1)
+	if MessageEncapsulatingTransportSize+s1+MessageInitiationSize > MaxMessageSize {
+		err := errors.New("handshake initiation exceeds MaxMessageSize")
+		peer.device.log.Errorf("%v - Failed to send handshake initiation: %v", peer, err)
+		return err
+	}
+
+	buf := make([]byte, MessageEncapsulatingTransportSize+s1+MessageInitiationSize)
+	if s1 > 0 {
+		if _, err := rand.Read(buf[MessageEncapsulatingTransportSize : MessageEncapsulatingTransportSize+s1]); err != nil {
+			peer.device.log.Errorf("%v - Failed to generate S1 prefix: %v", peer, err)
+			return err
+		}
+	}
+	packet := buf[MessageEncapsulatingTransportSize+s1:]
 	_ = msg.marshal(packet)
 	peer.cookieGenerator.AddMacs(packet)
+
+	if cip, err := cfg.headerProtectionCipher(buf[MessageEncapsulatingTransportSize : MessageEncapsulatingTransportSize+s1]); err != nil {
+		peer.device.log.Errorf("%v - Failed to create header protection cipher: %v", peer, err)
+		return err
+	} else if cip != nil {
+		cip.XORKeyStream(packet, packet)
+	} else if reserved, ok := peer.getReserved(); ok {
+		copy(packet[1:4], reserved[:])
+	}
+
+	if trailer := peer.randomTrailer(cfg, s1+MessageInitiationSize); len(trailer) > 0 {
+		if len(buf)+len(trailer) <= MaxMessageSize {
+			buf = append(buf, trailer...)
+		}
+	}
+
+	iPackets, err := peer.device.IPackets()
+	if err != nil {
+		peer.device.log.Errorf("%v - Failed to generate CPS I-packets: %v", peer, err)
+	}
+	junkPackets, err := peer.device.JunkPackets()
+	if err != nil {
+		peer.device.log.Errorf("%v - Failed to generate junk packets: %v", peer, err)
+	}
+	sendBufs := make([][]byte, 0, len(iPackets)+len(junkPackets)+1)
+	sendBufs = append(sendBufs, iPackets...)
+	sendBufs = append(sendBufs, junkPackets...)
+	sendBufs = append(sendBufs, buf)
 
 	peer.timersAnyAuthenticatedPacketTraversal()
 	peer.timersAnyAuthenticatedPacketSent()
 
 	if len(candidates) > 0 {
-		err = peer.sendHandshakeBuffers([][]byte{buf}, candidates)
+		err = peer.sendHandshakeBuffers(sendBufs, candidates)
 	} else {
-		err = peer.SendBuffers([][]byte{buf})
+		for _, pkt := range sendBufs {
+			if sendErr := peer.SendBuffers([][]byte{pkt}); sendErr != nil {
+				err = sendErr
+				break
+			}
+		}
 	}
 	if err != nil {
 		peer.device.log.Errorf("%v - Failed to send handshake initiation: %v", peer, err)
@@ -235,10 +309,39 @@ func (peer *Peer) SendHandshakeResponse() error {
 		return err
 	}
 
-	buf := make([]byte, MessageEncapsulatingTransportSize+MessageResponseSize)
-	packet := buf[MessageEncapsulatingTransportSize:]
+	cfg := peer.device.loadWireConfig()
+	s2 := int(cfg.s2)
+	if MessageEncapsulatingTransportSize+s2+MessageResponseSize > MaxMessageSize {
+		err := errors.New("handshake response exceeds MaxMessageSize")
+		peer.device.log.Errorf("%v - Failed to send handshake response: %v", peer, err)
+		return err
+	}
+
+	buf := make([]byte, MessageEncapsulatingTransportSize+s2+MessageResponseSize)
+	if s2 > 0 {
+		if _, err := rand.Read(buf[MessageEncapsulatingTransportSize : MessageEncapsulatingTransportSize+s2]); err != nil {
+			peer.device.log.Errorf("%v - Failed to generate S2 prefix: %v", peer, err)
+			return err
+		}
+	}
+	packet := buf[MessageEncapsulatingTransportSize+s2:]
 	_ = response.marshal(packet)
 	peer.cookieGenerator.AddMacs(packet)
+
+	if cip, err := cfg.headerProtectionCipher(buf[MessageEncapsulatingTransportSize : MessageEncapsulatingTransportSize+s2]); err != nil {
+		peer.device.log.Errorf("%v - Failed to create header protection cipher: %v", peer, err)
+		return err
+	} else if cip != nil {
+		cip.XORKeyStream(packet, packet)
+	} else if reserved, ok := peer.getReserved(); ok {
+		copy(packet[1:4], reserved[:])
+	}
+
+	if trailer := peer.randomTrailer(cfg, s2+MessageResponseSize); len(trailer) > 0 {
+		if len(buf)+len(trailer) <= MaxMessageSize {
+			buf = append(buf, trailer...)
+		}
+	}
 
 	err = peer.BeginSymmetricSession()
 	if err != nil {
@@ -267,10 +370,39 @@ func (device *Device) SendHandshakeCookie(initiatingElem *QueueHandshakeElement)
 		device.log.Errorf("Failed to create cookie reply: %v", err)
 		return err
 	}
+	cfg := device.loadWireConfig()
+	reply.Type = cfg.h3.PickOne()
 
-	buf := make([]byte, MessageEncapsulatingTransportSize+MessageCookieReplySize)
-	packet := buf[MessageEncapsulatingTransportSize:]
+	s3 := int(cfg.s3)
+	if MessageEncapsulatingTransportSize+s3+MessageCookieReplySize > MaxMessageSize {
+		err := errors.New("cookie reply exceeds MaxMessageSize")
+		device.log.Errorf("Failed to send cookie reply: %v", err)
+		return err
+	}
+
+	buf := make([]byte, MessageEncapsulatingTransportSize+s3+MessageCookieReplySize)
+	if s3 > 0 {
+		if _, err := rand.Read(buf[MessageEncapsulatingTransportSize : MessageEncapsulatingTransportSize+s3]); err != nil {
+			device.log.Errorf("Failed to generate S3 prefix: %v", err)
+			return err
+		}
+	}
+	packet := buf[MessageEncapsulatingTransportSize+s3:]
 	_ = reply.marshal(packet)
+
+	if cip, err := cfg.headerProtectionCipher(buf[MessageEncapsulatingTransportSize : MessageEncapsulatingTransportSize+s3]); err != nil {
+		device.log.Errorf("Failed to create header protection cipher: %v", err)
+		return err
+	} else if cip != nil {
+		cip.XORKeyStream(packet, packet)
+	}
+
+	if trailer := device.randomTrailer(cfg, s3+MessageCookieReplySize); len(trailer) > 0 {
+		if len(buf)+len(trailer) <= MaxMessageSize {
+			buf = append(buf, trailer...)
+		}
+	}
+
 	// TODO: allocation could be avoided
 	device.net.bind.Send([][]byte{buf}, initiatingElem.endpoint, MessageEncapsulatingTransportSize)
 
@@ -283,7 +415,7 @@ func (peer *Peer) keepKeyFreshSending() {
 		return
 	}
 	nonce := keypair.sendNonce.Load()
-	if nonce > RekeyAfterMessages || (keypair.isInitiator && sinceIncludingSleep(keypair.created) > RekeyAfterTime) {
+	if nonce > RekeyAfterMessages || (keypair.isInitiator && sinceIncludingSleep(keypair.created) > keypair.rekeyAfterTime()) {
 		peer.SendHandshakeInitiation(false)
 	}
 }
@@ -305,7 +437,6 @@ func (device *Device) RoutineReadFromTUN() {
 		elemsByPeer = make(map[*Peer]*QueueOutboundElementsContainer, batchSize)
 		count       = 0
 		sizes       = make([]int, batchSize)
-		offset      = MessageEncapsulatingTransportSize + MessageTransportHeaderSize
 	)
 
 	for i := range elems {
@@ -324,14 +455,34 @@ func (device *Device) RoutineReadFromTUN() {
 
 	for {
 		// read packets
-		count, readErr = device.tun.device.Read(bufs, sizes, offset)
+		readS4 := device.loadWireConfig().s4
+		readOffset := MessageEncapsulatingTransportSize + int(readS4) + MessageTransportHeaderSize
+		if readOffset+poly1305.TagSize >= MaxMessageSize {
+			readS4 = 0
+			readOffset = MessageEncapsulatingTransportSize + MessageTransportHeaderSize
+		}
+		count, readErr = device.tun.device.Read(bufs, sizes, readOffset)
+		curS4 := device.loadWireConfig().s4
+		curOffset := MessageEncapsulatingTransportSize + int(curS4) + MessageTransportHeaderSize
+		if curOffset+poly1305.TagSize >= MaxMessageSize {
+			curS4 = 0
+			curOffset = MessageEncapsulatingTransportSize + MessageTransportHeaderSize
+		}
 		for i := 0; i < count; i++ {
 			if sizes[i] < 1 {
 				continue
 			}
 
 			elem := elems[i]
-			elem.packet = bufs[i][offset : offset+sizes[i]]
+			if curOffset+sizes[i]+poly1305.TagSize > len(elem.buffer) {
+				continue
+			}
+			if curOffset != readOffset {
+				copy(elem.buffer[curOffset:curOffset+sizes[i]], bufs[i][readOffset:readOffset+sizes[i]])
+			}
+			elem.padding = curS4
+			elem.isKeepalive = false
+			elem.packet = elem.buffer[curOffset : curOffset+sizes[i]]
 
 			// lookup peer
 			var peer *Peer
@@ -464,14 +615,19 @@ func (device *Device) InputPacket(destination []byte, packetSlices [][]byte) {
 	for _, packetSlice := range packetSlices {
 		totalLength += len(packetSlice)
 	}
-	allocLength := MessageEncapsulatingTransportSize + MessageTransportHeaderSize + totalLength + PaddingMultiple + chacha20poly1305.Overhead
-	if allocLength > MaxMessageSize {
+	cfg := device.loadWireConfig()
+	s4 := cfg.s4
+	allocLength, ok := device.outboundBufferAllocSize(totalLength, cfg)
+	if !ok {
 		return
 	}
 	elem := device.GetOutboundElement()
 	elem.buffer = device.GetOutboundBuffer(allocLength)
 	elem.nonce = 0
-	packet := elem.buffer[MessageEncapsulatingTransportSize+MessageTransportHeaderSize:]
+	elem.padding = s4
+	elem.isKeepalive = false
+	contentOffset := MessageEncapsulatingTransportSize + int(s4) + MessageTransportHeaderSize
+	packet := elem.buffer[contentOffset:]
 	var n int
 	for _, packetSlice := range packetSlices {
 		n += copy(packet[n:], packetSlice)
@@ -497,6 +653,8 @@ type InputPacketRef struct {
 func (device *Device) InputPackets(packets []*InputPacketRef) []*InputPacketRef {
 	var unmatched []*InputPacketRef
 	elemsByPeer := make(map[*Peer][]*QueueOutboundElementsContainer, len(packets))
+	cfg := device.loadWireConfig()
+	s4 := cfg.s4
 	for _, packetRef := range packets {
 		peer := device.inputPacketPeer(packetRef.Destination, packetRef.PacketSlices)
 		if peer == nil {
@@ -510,14 +668,17 @@ func (device *Device) InputPackets(packets []*InputPacketRef) []*InputPacketRef 
 		for _, packetSlice := range packetRef.PacketSlices {
 			totalLength += len(packetSlice)
 		}
-		allocLength := MessageEncapsulatingTransportSize + MessageTransportHeaderSize + totalLength + PaddingMultiple + chacha20poly1305.Overhead
-		if allocLength > MaxMessageSize {
+		allocLength, ok := device.outboundBufferAllocSize(totalLength, cfg)
+		if !ok {
 			continue
 		}
 		elem := device.GetOutboundElement()
 		elem.buffer = device.GetOutboundBuffer(allocLength)
 		elem.nonce = 0
-		packet := elem.buffer[MessageEncapsulatingTransportSize+MessageTransportHeaderSize:]
+		elem.padding = s4
+		elem.isKeepalive = false
+		contentOffset := MessageEncapsulatingTransportSize + int(s4) + MessageTransportHeaderSize
+		packet := elem.buffer[contentOffset:]
 		var n int
 		for _, packetSlice := range packetRef.PacketSlices {
 			n += copy(packet[n:], packetSlice)
@@ -578,7 +739,7 @@ top:
 	}
 
 	keypair := peer.keypairs.Current()
-	if keypair == nil || keypair.sendNonce.Load() >= RejectAfterMessages || sinceIncludingSleep(keypair.created) >= RejectAfterTime {
+	if keypair == nil || keypair.sendNonce.Load() >= RejectAfterMessages || sinceIncludingSleep(keypair.created) >= keypair.rejectAfterTime() {
 		peer.SendHandshakeInitiation(false)
 		return
 	}
@@ -678,7 +839,6 @@ func calculatePaddingSize(packetSize, mtu int) int {
  * Obs. One instance per core
  */
 func (device *Device) RoutineEncryption(id int) {
-	var paddingZeros [PaddingMultiple]byte
 	var nonce [chacha20poly1305.NonceSize]byte
 
 	defer device.log.Verbosef("Routine: encryption worker %d - stopped", id)
@@ -686,33 +846,69 @@ func (device *Device) RoutineEncryption(id int) {
 
 	for elemsContainer := range device.queue.encryption.c {
 		for _, elem := range elemsContainer.elems {
-			// populate header fields
-			header := elem.buffer[MessageEncapsulatingTransportSize : MessageEncapsulatingTransportSize+MessageTransportHeaderSize]
+			cfg := device.loadWireConfig()
+			if p := cfg.s4; p != elem.padding {
+				oldContentOffset := MessageEncapsulatingTransportSize + int(elem.padding) + MessageTransportHeaderSize
+				newContentOffset := MessageEncapsulatingTransportSize + int(p) + MessageTransportHeaderSize
+				if newContentOffset+len(elem.packet)+chacha20poly1305.Overhead > len(elem.buffer) {
+					elem.packet = nil
+					continue
+				}
+				n := copy(elem.buffer[newContentOffset:], elem.buffer[oldContentOffset:oldContentOffset+len(elem.packet)])
+				elem.packet = elem.buffer[newContentOffset : newContentOffset+n]
+				elem.padding = p
+			}
+
+			s4 := int(elem.padding)
+			headerStart := MessageEncapsulatingTransportSize + s4
+			contentOffset := headerStart + MessageTransportHeaderSize
+			header := elem.buffer[headerStart:contentOffset]
 
 			fieldType := header[0:4]
 			fieldReceiver := header[4:8]
 			fieldNonce := header[8:16]
 
-			binary.LittleEndian.PutUint32(fieldType, MessageTransportType)
+			binary.LittleEndian.PutUint32(fieldType, cfg.h4.PickOne())
 			binary.LittleEndian.PutUint32(fieldReceiver, elem.keypair.remoteIndex)
 			binary.LittleEndian.PutUint64(fieldNonce, elem.nonce)
 
-			// pad content to multiple of 16
-			paddingSize := calculatePaddingSize(len(elem.packet), int(device.tun.mtu.Load()))
-			elem.packet = append(elem.packet, paddingZeros[:paddingSize]...)
+			// Pad plaintext in-place inside elem.buffer (without reallocating out of sing buffer pool).
+			plaintextLen := len(elem.packet)
+			maxRoom := len(elem.buffer) - (contentOffset + plaintextLen + chacha20poly1305.Overhead)
+			if maxRoom < 0 {
+				maxRoom = 0
+			}
+			paddingSize := elem.peer.transportPaddingSize(cfg, plaintextLen, elem.padding, maxRoom)
+			if paddingSize > 0 {
+				clear(elem.buffer[contentOffset+plaintextLen : contentOffset+plaintextLen+paddingSize])
+				elem.packet = elem.buffer[contentOffset : contentOffset+plaintextLen+paddingSize]
+			}
 
-			// encrypt content and release to consumer
-
+			// Encrypt content in-place and release to consumer.
 			binary.LittleEndian.PutUint64(nonce[4:], elem.nonce)
-			elem.packet = elem.keypair.send.Seal(
+			sealed := elem.keypair.send.Seal(
 				header,
 				nonce[:],
 				elem.packet,
 				nil,
 			)
 
-			// re-slice packet to include encapsulating transport space
-			elem.packet = elem.buffer[:MessageEncapsulatingTransportSize+len(elem.packet)]
+			// Write S4 random prefix if configured.
+			if s4 > 0 {
+				if _, err := rand.Read(elem.buffer[MessageEncapsulatingTransportSize:headerStart]); err != nil {
+					clear(elem.buffer[MessageEncapsulatingTransportSize:headerStart])
+				}
+			}
+
+			// Protect 16B transport header with ChaCha20 HPK or apply conditional WARP reserved bytes.
+			if cip, err := cfg.headerProtectionCipher(elem.buffer[MessageEncapsulatingTransportSize:headerStart]); err == nil && cip != nil {
+				cip.XORKeyStream(header, header)
+			} else if reserved, ok := elem.peer.getReserved(); ok {
+				copy(header[1:4], reserved[:])
+			}
+
+			// Re-slice packet to include encapsulating transport headroom + S4 + header + ciphertext + tag.
+			elem.packet = elem.buffer[:headerStart+len(sealed)]
 		}
 		elemsContainer.filling.Done()
 	}
@@ -778,18 +974,24 @@ func (peer *Peer) processOutboundContainer(elemsContainer *QueueOutboundElements
 
 	dataSent := false
 	for _, elem := range elemsContainer.elems {
-		if len(elem.packet[MessageEncapsulatingTransportSize:]) != MessageKeepaliveSize {
+		if len(elem.packet) == 0 {
+			continue
+		}
+		if !elem.isKeepalive {
 			dataSent = true
 		}
 		scratch = append(scratch, elem.packet)
 	}
 
-	peer.timersAnyAuthenticatedPacketTraversal()
-	peer.timersAnyAuthenticatedPacketSent()
+	var err error
+	if len(scratch) > 0 {
+		peer.timersAnyAuthenticatedPacketTraversal()
+		peer.timersAnyAuthenticatedPacketSent()
 
-	err := peer.SendBuffers(scratch)
-	if dataSent {
-		peer.timersDataSent()
+		err = peer.SendBuffers(scratch)
+		if dataSent {
+			peer.timersDataSent()
+		}
 	}
 	peer.queuedOutboundPackets.Add(-int32(len(elemsContainer.elems)))
 	for _, elem := range elemsContainer.elems {
