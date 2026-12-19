@@ -1,0 +1,83 @@
+name: Fuzz (AWG)
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      fuzz_time:
+        description: "Per-target fuzzing duration (e.g. 30s)"
+        required: true
+        type: string
+        default: "30s"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-awg-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fuzz:
+    name: Daily Randomized Fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - FuzzAWGParseCPS
+          - FuzzAWGParseUintRange
+          - FuzzAWGReceiveAndDemux
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Detect AWG fuzzers
+        id: detect
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "has_fuzz=$([ -f device/awg_fuzz_test.go ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - name: Skip notice (pre-AWG baseline)
+        if: steps.detect.outputs.has_fuzz != 'true'
+        shell: bash
+        run: |
+          echo "device/awg_fuzz_test.go not present yet; skipping fuzz target."
+
+      - name: Setup Go
+        if: steps.detect.outputs.has_fuzz == 'true'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26.x'
+          check-latest: true
+          cache: true
+          cache-dependency-path: 'go.sum'
+
+      - name: Run fuzz target
+        if: steps.detect.outputs.has_fuzz == 'true'
+        shell: bash
+        env:
+          FUZZ_TARGET: ${{ matrix.target }}
+          FUZZ_TIME: ${{ inputs.fuzz_time || '30s' }}
+        run: |
+          set -euo pipefail
+          if ! [[ "${FUZZ_TIME}" =~ ^[0-9]+(s|m)$ ]]; then
+            echo "Invalid fuzz_time '${FUZZ_TIME}', expected e.g. 30s or 2m" >&2
+            exit 1
+          fi
+          go test -run='^$' "-fuzz=^${FUZZ_TARGET}\$" "-fuzztime=${FUZZ_TIME}" ./device
+
+      - name: Upload failing fuzz corpus
+        if: failure() && steps.detect.outputs.has_fuzz == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-corpus-${{ matrix.target }}
+          path: device/testdata/fuzz
+          if-no-files-found: ignore
+          retention-days: 14
