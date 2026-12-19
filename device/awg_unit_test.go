@@ -769,3 +769,47 @@ func TestAWGLiveConfigAtomicSwapNoTornHPK(t *testing.T) {
 	default:
 	}
 }
+
+func TestRangedRekeyTimeoutNeverSuppressesInitialOrRetryHandshake(t *testing.T) {
+	t.Parallel()
+
+	t.Run("initial-handshake", func(t *testing.T) {
+		for i := 0; i < 5; i++ {
+			_, _, srvTun, cliTun, _, _, _ := makeInterceptPair(t, "ranged-rekey-init", []string{
+				"rekey_timeout=1-60",
+			}, nil, nil)
+			cliTun.inbound <- unitIPv4UDPPacket("10.9.0.2", "10.9.0.1", []byte("initial-handshake"))
+			select {
+			case <-srvTun.packetsOut:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("iteration %d: initial handshake suppressed or timed out with rekey_timeout=1-60", i)
+			}
+		}
+	})
+
+	t.Run("retransmit", func(t *testing.T) {
+		_, _, _, cliTun, _, cliBind, _ := makeInterceptPair(t, "ranged-rekey-retry", []string{
+			"rekey_timeout=1-2",
+		}, nil, nil)
+		cliBind.holdAll.Store(true)
+		cliTun.inbound <- unitIPv4UDPPacket("10.9.0.2", "10.9.0.1", []byte("trigger-retry"))
+
+		waitForSends := func(want int, timeout time.Duration) bool {
+			deadline := time.Now().Add(timeout)
+			for time.Now().Before(deadline) {
+				if len(cliBind.sends()) >= want {
+					return true
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+			return len(cliBind.sends()) >= want
+		}
+
+		if !waitForSends(1, 2*time.Second) {
+			t.Fatal("timed out waiting for initial handshake initiation")
+		}
+		if !waitForSends(2, 5*time.Second) {
+			t.Fatalf("timed out waiting for retransmit initiation; saw only %d send(s)", len(cliBind.sends()))
+		}
+	})
+}

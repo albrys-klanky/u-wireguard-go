@@ -202,7 +202,10 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
 		peer.timers.handshakeAttempts.Store(0)
 	}
 
-	rekeyTimeout := peer.device.rekeyTimeout()
+	rekeyTimeout := time.Duration(peer.timers.retransmitDuration.Load())
+	if rekeyTimeout <= 0 {
+		rekeyTimeout = peer.device.rekeyTimeoutMin()
+	}
 	peer.handshake.mutex.RLock()
 	if sinceIncludingSleep(peer.handshake.lastSentHandshake) < rekeyTimeout {
 		peer.handshake.mutex.RUnlock()
@@ -298,6 +301,7 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
 
 func (peer *Peer) SendHandshakeResponse() error {
 	peer.handshake.mutex.Lock()
+	peer.timers.retransmitDuration.Store(0)
 	peer.handshake.lastSentHandshake = time.Now()
 	peer.handshake.mutex.Unlock()
 

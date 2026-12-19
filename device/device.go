@@ -866,6 +866,20 @@ func (device *Device) rekeyTimeout() time.Duration {
 	return RekeyTimeout
 }
 
+func (device *Device) rekeyTimeoutMin() time.Duration {
+	if r := device.timings.rekeyTimeoutSec.Load(); !r.IsZero() {
+		return time.Duration(r.Min) * time.Second
+	}
+	return RekeyTimeout
+}
+
+func (device *Device) rekeyTimeoutMax() time.Duration {
+	if r := device.timings.rekeyTimeoutSec.Load(); !r.IsZero() {
+		return time.Duration(r.Max) * time.Second
+	}
+	return RekeyTimeout
+}
+
 func (device *Device) rejectAfterTime() time.Duration {
 	if r := device.timings.rejectAfterTimeSec.Load(); !r.IsZero() {
 		return time.Duration(r.PickOne()) * time.Second

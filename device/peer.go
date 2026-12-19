@@ -284,7 +284,8 @@ func (peer *Peer) Start() {
 	peer.queuedOutboundPackets.Store(0)
 
 	peer.handshake.mutex.Lock()
-	peer.handshake.lastSentHandshake = time.Now().Add(-(device.rekeyTimeout() + time.Second))
+	peer.timers.retransmitDuration.Store(0)
+	peer.handshake.lastSentHandshake = time.Now().Add(-(device.rekeyTimeoutMax() + time.Second))
 	peer.handshake.mutex.Unlock()
 
 	peer.device.queue.encryption.wg.Add(1) // keep encryption queue open for our writes
@@ -352,7 +353,8 @@ func (peer *Peer) ExpireCurrentKeypairs() {
 	handshake.mutex.Lock()
 	peer.device.indexTable.Delete(handshake.localIndex)
 	handshake.Clear()
-	peer.handshake.lastSentHandshake = time.Now().Add(-(peer.device.rekeyTimeout() + time.Second))
+	peer.timers.retransmitDuration.Store(0)
+	peer.handshake.lastSentHandshake = time.Now().Add(-(peer.device.rekeyTimeoutMax() + time.Second))
 	handshake.mutex.Unlock()
 
 	keypairs := &peer.keypairs
