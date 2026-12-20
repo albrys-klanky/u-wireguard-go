@@ -8,7 +8,7 @@ package device
 import (
 	"fmt"
 
-	"github.com/sagernet/wireguard-go/tun"
+	"github.com/albrys-klanky/u-wireguard-go/tun"
 )
 
 const DefaultMTU = 1420

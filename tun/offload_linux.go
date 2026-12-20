@@ -12,7 +12,7 @@ import (
 	"io"
 	"unsafe"
 
-	"github.com/sagernet/wireguard-go/conn"
+	"github.com/albrys-klanky/u-wireguard-go/conn"
 	"golang.org/x/sys/unix"
 )
 

@@ -8,6 +8,7 @@
 package conn
 
 import (
+	"math"
 	"runtime"
 
 	"golang.org/x/sys/unix"
@@ -31,13 +32,17 @@ func (s *StdNetBind) SetMark(mark uint32) error {
 	if fwmarkIoctl == 0 {
 		return nil
 	}
+	if mark > math.MaxInt32 {
+		return unix.EINVAL
+	}
+	markInt := int(mark)
 	if s.ipv4 != nil {
 		fd, err := s.ipv4.SyscallConn()
 		if err != nil {
 			return err
 		}
 		err = fd.Control(func(fd uintptr) {
-			operr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, fwmarkIoctl, int(mark))
+			operr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, fwmarkIoctl, markInt)
 		})
 		if err == nil {
 			err = operr
@@ -52,7 +57,7 @@ func (s *StdNetBind) SetMark(mark uint32) error {
 			return err
 		}
 		err = fd.Control(func(fd uintptr) {
-			operr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, fwmarkIoctl, int(mark))
+			operr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, fwmarkIoctl, markInt)
 		})
 		if err == nil {
 			err = operr
