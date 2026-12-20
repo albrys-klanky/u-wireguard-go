@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sagernet/wireguard-go/conn"
-	"github.com/sagernet/wireguard-go/device"
-	"github.com/sagernet/wireguard-go/tun"
+	"github.com/albrys-klanky/u-wireguard-go/conn"
+	"github.com/albrys-klanky/u-wireguard-go/device"
+	"github.com/albrys-klanky/u-wireguard-go/tun"
 
 	"golang.org/x/crypto/curve25519"
 )

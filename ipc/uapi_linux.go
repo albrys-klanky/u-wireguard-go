@@ -9,7 +9,7 @@ import (
 	"net"
 	"os"
 
-	"github.com/sagernet/wireguard-go/rwcancel"
+	"github.com/albrys-klanky/u-wireguard-go/rwcancel"
 	"golang.org/x/sys/unix"
 )
 
