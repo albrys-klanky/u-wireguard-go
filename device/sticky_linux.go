@@ -18,8 +18,8 @@ import (
 	"sync"
 	"unsafe"
 
-	"github.com/sagernet/wireguard-go/conn"
-	"github.com/sagernet/wireguard-go/rwcancel"
+	"github.com/albrys-klanky/u-wireguard-go/conn"
+	"github.com/albrys-klanky/u-wireguard-go/rwcancel"
 	"golang.org/x/sys/unix"
 )
 

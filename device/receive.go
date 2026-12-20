@@ -14,7 +14,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/sagernet/wireguard-go/conn"
+	"github.com/albrys-klanky/u-wireguard-go/conn"
+	"golang.org/x/crypto/chacha20"
 	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/net/ipv4"
 	"golang.org/x/net/ipv6"
@@ -33,6 +34,7 @@ type QueueInboundElement struct {
 	counter  uint64
 	keypair  *Keypair
 	endpoint conn.Endpoint
+	padding  uint32
 }
 
 type QueueInboundElementsContainer struct {
@@ -54,6 +56,7 @@ func (elem *QueueInboundElement) clearPointers() {
 	elem.packet = nil
 	elem.keypair = nil
 	elem.endpoint = nil
+	elem.padding = 0
 }
 
 /* Called when a new authenticated message has been received
@@ -65,10 +68,158 @@ func (peer *Peer) keepKeyFreshReceiving() {
 		return
 	}
 	keypair := peer.keypairs.Current()
-	if keypair != nil && keypair.isInitiator && sinceIncludingSleep(keypair.created) > (RejectAfterTime-KeepaliveTimeout-RekeyTimeout) {
+	if keypair != nil && keypair.isInitiator && sinceIncludingSleep(keypair.created) > keypair.lastMinuteHandshakeThreshold() {
 		peer.timers.sentLastMinuteHandshake.Store(true)
 		peer.SendHandshakeInitiation(false)
 	}
+}
+
+func (device *Device) DeterminePacketTypeAndPadding(packet []byte) (canonicalType uint32, wireType uint32, padding uint32, cip *chacha20.Cipher, ok bool) {
+	cfg := device.loadWireConfig()
+	s1 := cfg.s1
+	s2 := cfg.s2
+	s3 := cfg.s3
+	s4 := cfg.s4
+	h1 := cfg.h1
+	h2 := cfg.h2
+	h3 := cfg.h3
+	h4 := cfg.h4
+	randomTrailers := cfg.randomTrailers
+
+	var typeMask uint32
+	if cfg.hasHPK {
+		if len(packet) < HeaderCipherNonceSize {
+			return 0, 0, 0, nil, false
+		}
+		var err error
+		cip, err = cfg.headerProtectionCipher(packet[:HeaderCipherNonceSize])
+		if err != nil || cip == nil {
+			return 0, 0, 0, nil, false
+		}
+		var maskBuf [4]byte
+		cip.XORKeyStream(maskBuf[:], maskBuf[:])
+		typeMask = binary.LittleEndian.Uint32(maskBuf[:])
+	}
+
+	readTypeAt := func(pad uint32) (uint32, bool) {
+		if len(packet) < int(pad)+4 {
+			return 0, false
+		}
+		return binary.LittleEndian.Uint32(packet[pad:pad+4]) ^ typeMask, true
+	}
+
+	matchTransport := false
+	var transportWireType uint32
+	if t4, hasT4 := readTypeAt(s4); hasT4 && len(packet) >= int(s4)+MessageTransportSize && h4.Contains(t4) {
+		matchTransport = true
+		transportWireType = t4
+		if s1 == s4 && s2 == s4 && s3 == s4 {
+			return MessageTransportType, t4, s4, cip, true
+		}
+	}
+
+	matchHandshake := func(pad uint32, fixedLen int, hdr UintRange, allowTrailer bool) (uint32, bool) {
+		if len(packet) < int(pad)+fixedLen {
+			return 0, false
+		}
+		if len(packet) > int(pad)+fixedLen && !allowTrailer {
+			return 0, false
+		}
+		t, hasT := readTypeAt(pad)
+		if !hasT || !hdr.Contains(t) {
+			return 0, false
+		}
+		return t, true
+	}
+
+	type candidate struct {
+		canon    uint32
+		wireType uint32
+		pad      uint32
+	}
+	var hsCands [3]candidate
+	hsCount := 0
+	if wt, hit := matchHandshake(s1, MessageInitiationSize, h1, randomTrailers); hit {
+		hsCands[hsCount] = candidate{MessageInitiationType, wt, s1}
+		hsCount++
+	}
+	if wt, hit := matchHandshake(s2, MessageResponseSize, h2, randomTrailers); hit {
+		hsCands[hsCount] = candidate{MessageResponseType, wt, s2}
+		hsCount++
+	}
+	if wt, hit := matchHandshake(s3, MessageCookieReplySize, h3, randomTrailers); hit {
+		hsCands[hsCount] = candidate{MessageCookieReplyType, wt, s3}
+		hsCount++
+	}
+
+	if matchTransport && hsCount == 0 {
+		return MessageTransportType, transportWireType, s4, cip, true
+	}
+
+	if matchTransport && hsCount > 0 {
+		// Disambiguate overlapping S_i != S4 candidates using active indexTable membership.
+		var receiver uint32
+		if cip != nil {
+			peekCip, err := cfg.headerProtectionCipher(packet[:HeaderCipherNonceSize])
+			if err == nil && peekCip != nil {
+				var hdr [MessageTransportOffsetCounter]byte
+				peekCip.XORKeyStream(hdr[:], packet[s4:s4+MessageTransportOffsetCounter])
+				receiver = binary.LittleEndian.Uint32(hdr[MessageTransportOffsetReceiver:MessageTransportOffsetCounter])
+			}
+		} else {
+			receiver = binary.LittleEndian.Uint32(packet[s4+MessageTransportOffsetReceiver : s4+MessageTransportOffsetCounter])
+		}
+		if entry := device.indexTable.Lookup(receiver); entry.keypair != nil {
+			return MessageTransportType, transportWireType, s4, cip, true
+		}
+	}
+
+	if hsCount == 1 {
+		return hsCands[0].canon, hsCands[0].wireType, hsCands[0].pad, cip, true
+	}
+	if hsCount > 1 {
+		var scratch [MessageInitiationSize]byte
+		for i := 0; i < hsCount; i++ {
+			cand := hsCands[i]
+			switch cand.canon {
+			case MessageInitiationType, MessageResponseType:
+				msgLen := MessageInitiationSize
+				if cand.canon == MessageResponseType {
+					msgLen = MessageResponseSize
+				}
+				msg := scratch[:msgLen]
+				copy(msg, packet[cand.pad:int(cand.pad)+msgLen])
+				if cip != nil {
+					peekCip, err := cfg.headerProtectionCipher(packet[:HeaderCipherNonceSize])
+					if err != nil || peekCip == nil {
+						continue
+					}
+					peekCip.XORKeyStream(msg, msg)
+				}
+				if device.cookieChecker.CheckMAC1(msg) {
+					return cand.canon, cand.wireType, cand.pad, cip, true
+				}
+			case MessageCookieReplyType:
+				var receiver uint32
+				if cip != nil {
+					peekCip, err := cfg.headerProtectionCipher(packet[:HeaderCipherNonceSize])
+					if err == nil && peekCip != nil {
+						var hdr [MessageTransportOffsetCounter]byte
+						peekCip.XORKeyStream(hdr[:], packet[cand.pad:cand.pad+MessageTransportOffsetCounter])
+						receiver = binary.LittleEndian.Uint32(hdr[4:8])
+					}
+				} else {
+					receiver = binary.LittleEndian.Uint32(packet[cand.pad+4 : cand.pad+8])
+				}
+				if entry := device.indexTable.Lookup(receiver); entry.peer != nil {
+					return cand.canon, cand.wireType, cand.pad, cip, true
+				}
+			}
+		}
+		return hsCands[0].canon, hsCands[0].wireType, hsCands[0].pad, cip, true
+	}
+
+	return 0, 0, 0, nil, false
 }
 
 /* Receives incoming datagrams for the device
@@ -142,10 +293,33 @@ func (device *Device) RoutineReceiveIncoming(maxBatchSize int, recv conn.Receive
 				continue
 			}
 
-			// check size of packet
-
 			packet := bufsArrs[i][:size]
-			msgType := binary.LittleEndian.Uint32(packet[:4])
+			if device.hasReserved.Load() {
+				clear(packet[1:4])
+			}
+
+			msgType, wireType, padding, cip, ok := device.DeterminePacketTypeAndPadding(packet)
+			if !ok {
+				device.log.Verbosef("Received message with unknown type")
+				continue
+			}
+
+			packet = packet[padding:]
+			if cip != nil {
+				var headerLen int
+				switch msgType {
+				case MessageTransportType:
+					headerLen = MessageTransportHeaderSize
+				case MessageInitiationType:
+					headerLen = MessageInitiationSize
+				case MessageResponseType:
+					headerLen = MessageResponseSize
+				case MessageCookieReplyType:
+					headerLen = MessageCookieReplySize
+				}
+				binary.LittleEndian.PutUint32(packet[:4], wireType)
+				cip.XORKeyStream(packet[4:headerLen], packet[4:headerLen])
+			}
 
 			switch msgType {
 
@@ -172,7 +346,7 @@ func (device *Device) RoutineReceiveIncoming(maxBatchSize int, recv conn.Receive
 
 				// check keypair expiry
 
-				if sinceIncludingSleep(keypair.created) > RejectAfterTime {
+				if sinceIncludingSleep(keypair.created) > keypair.rejectAfterTime() {
 					continue
 				}
 
@@ -184,6 +358,7 @@ func (device *Device) RoutineReceiveIncoming(maxBatchSize int, recv conn.Receive
 				elem.keypair = keypair
 				elem.endpoint = endpoints[i]
 				elem.counter = 0
+				elem.padding = padding
 
 				elemsForPeer, ok := elemsByPeer[peer]
 				if !ok {
@@ -198,19 +373,22 @@ func (device *Device) RoutineReceiveIncoming(maxBatchSize int, recv conn.Receive
 			// otherwise it is a fixed size & handshake related packet
 
 			case MessageInitiationType:
-				if len(packet) != MessageInitiationSize {
+				if len(packet) < MessageInitiationSize {
 					continue
 				}
+				packet = packet[:MessageInitiationSize]
 
 			case MessageResponseType:
-				if len(packet) != MessageResponseSize {
+				if len(packet) < MessageResponseSize {
 					continue
 				}
+				packet = packet[:MessageResponseSize]
 
 			case MessageCookieReplyType:
-				if len(packet) != MessageCookieReplySize {
+				if len(packet) < MessageCookieReplySize {
 					continue
 				}
+				packet = packet[:MessageCookieReplySize]
 
 			default:
 				device.log.Verbosef("Received message with unknown type")
@@ -333,7 +511,7 @@ func (device *Device) RoutineHandshake(id int) {
 
 			// endpoints destination address is the source of the datagram
 
-			if device.IsUnderLoad() {
+			if !device.loadWireConfig().disableCookies && device.IsUnderLoad() {
 
 				// verify MAC2 field
 
@@ -505,8 +683,9 @@ func (peer *Peer) processInboundContainer(elemsContainer *QueueInboundElementsCo
 			ep.FromPeer(peer.handshake.remoteStatic)
 		}
 		rxBytesLen += uint64(len(elem.packet) + MinMessageSize)
+		peer.updateUDPWindow(int(elem.padding) + MessageTransportHeaderSize + len(elem.packet))
 
-		if len(elem.packet) == 0 {
+		if len(elem.packet) == 0 || (elem.packet[0] == 0 && isZero(elem.packet)) {
 			device.log.Verbosef("%v - Receiving keepalive packet", peer)
 			continue
 		}
@@ -553,7 +732,7 @@ func (peer *Peer) processInboundContainer(elemsContainer *QueueInboundElementsCo
 			continue
 		}
 
-		scratch = append(scratch, elem.buffer[:MessageTransportOffsetContent+len(elem.packet)])
+		scratch = append(scratch, elem.buffer[int(elem.padding):int(elem.padding)+MessageTransportOffsetContent+len(elem.packet)])
 	}
 
 	peer.rxBytes.Add(rxBytesLen)

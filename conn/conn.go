@@ -58,6 +58,10 @@ type Bind interface {
 	// the ReceiveFuncs, and the maximum expected to be passed to SendBatch.
 	BatchSize() int
 
+	// SetReservedForEndpoint is retained for SagerNet/wireguard-go Bind API
+	// compatibility and is a no-op in built-in binds; per-peer Cloudflare WARP
+	// reserved bytes are configured via UAPI (reserved=<6 hex chars>) and stamped
+	// inside package device.
 	SetReservedForEndpoint(destination netip.AddrPort, reserved [3]byte)
 }
 

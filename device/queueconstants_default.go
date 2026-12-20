@@ -7,7 +7,7 @@
 
 package device
 
-import "github.com/sagernet/wireguard-go/conn"
+import "github.com/albrys-klanky/u-wireguard-go/conn"
 
 const (
 	QueueStagedSize            = conn.IdealBatchSize
