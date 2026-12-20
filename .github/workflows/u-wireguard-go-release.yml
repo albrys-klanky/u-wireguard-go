@@ -54,15 +54,15 @@ jobs:
           set -euo pipefail
           if [ "${EVENT_NAME}" = "push" ]; then
             TAG="${REF_NAME}"
-            if ! [[ "${TAG}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-u\.[0-9]+)?(-[0-9A-Za-z.-]+)?$ ]]; then
-              echo "Invalid release tag '${TAG}'. Expected Go semver format: v<x.y.z>[-u.<n>][-<prerelease>]." >&2
+            if ! [[ "${TAG}" =~ ^v([01])\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-u\.(0|[1-9][0-9]*))?(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "Invalid release tag '${TAG}'. Expected Go semver format for v0/v1 module path: v<0|1>.<minor>.<patch>[-u.<n>][-<prerelease>]." >&2
               exit 1
             fi
             VERSION="${TAG#v}"
-            if [[ "${TAG}" =~ -(alpha|beta|rc)([.-][0-9A-Za-z.-]*)?$ ]]; then
-              IS_PRERELEASE="true"
-            else
+            if [[ "${TAG}" =~ ^v[01]\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-u\.(0|[1-9][0-9]*))?$ ]]; then
               IS_PRERELEASE="false"
+            else
+              IS_PRERELEASE="true"
             fi
             git fetch --no-tags origin "+refs/heads/u-main:refs/remotes/origin/u-main"
             git merge-base --is-ancestor HEAD refs/remotes/origin/u-main || {
@@ -71,8 +71,8 @@ jobs:
             }
           else
             VERSION="${INPUT_VERSION#v}"
-            if ! [[ "${VERSION}" =~ ^([0-9]+\.[0-9]+\.[0-9]+)(-u\.[0-9]+)?(-[0-9A-Za-z.-]+)?$ ]]; then
-              echo "Invalid dry-run version '${INPUT_VERSION}'. Expected Go semver format: <x.y.z>[-u.<n>][-<prerelease>]." >&2
+            if ! [[ "${VERSION}" =~ ^([01])\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-u\.(0|[1-9][0-9]*))?(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "Invalid dry-run version '${INPUT_VERSION}'. Expected Go semver format for v0/v1 module path: <0|1>.<minor>.<patch>[-u.<n>][-<prerelease>]." >&2
               exit 1
             fi
             TAG="v${VERSION}"
@@ -150,6 +150,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 1
           persist-credentials: false
 
